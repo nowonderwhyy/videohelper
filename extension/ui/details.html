@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Media Details - VideoHelper</title>
+    <link rel="icon" href="../icons/logo-32.png" />
+    <link rel="stylesheet" href="common.css" />
+    <style>
+      #toolbar {
+        padding: var(--spacing-medium);
+        gap: var(--spacing-medium);
+      }
+      #media_title {
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+        flex: 1 1 200px;
+        user-select: text;
+      }
+      #gone {
+        padding: var(--spacing-x-large);
+        gap: var(--spacing-medium);
+      }
+      #gone h2 {
+        font-size: 1.1rem;
+      }
+      section.card {
+        padding: var(--spacing-large);
+        display: flex;
+        flex-direction: column;
+        gap: var(--spacing-medium);
+      }
+      section.card > h2 {
+        font-size: 1.1rem;
+        font-weight: 600;
+      }
+      .table-wrap {
+        overflow-x: auto;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        user-select: text;
+      }
+      th,
+      td {
+        text-align: left;
+        vertical-align: top;
+        padding: var(--spacing-small) var(--spacing-medium);
+        border-bottom: var(--hardware-pixel) solid var(--theme-box-border);
+      }
+      tr:last-child > td,
+      tr:last-child > th {
+        border-bottom-style: none;
+      }
+      #props th {
+        width: 180px;
+        font-family: ui-monospace, monospace;
+        font-weight: normal;
+        opacity: 0.75;
+        white-space: nowrap;
+      }
+      #props td {
+        word-break: break-all;
+      }
+      td pre {
+        margin: 0;
+        font-family: ui-monospace, monospace;
+        font-size: 0.9rem;
+        white-space: pre-wrap;
+        word-break: break-all;
+        max-height: 260px;
+        overflow: auto;
+      }
+      .hint {
+        opacity: 0.6;
+        margin-left: var(--spacing-medium);
+      }
+      .null {
+        opacity: 0.45;
+        font-style: italic;
+      }
+      .bool {
+        font-family: ui-monospace, monospace;
+      }
+      #variants thead th {
+        font-weight: 600;
+        white-space: nowrap;
+        border-bottom-width: 1px;
+      }
+      #variants td {
+        white-space: nowrap;
+      }
+      #variants td.wrap {
+        font-family: ui-monospace, monospace;
+        font-size: 0.9rem;
+      }
+      #variants tr.selected {
+        background-color: light-dark(var(--sky-100), hsl(201 90% 27.5% / 35%));
+      }
+      .badge {
+        font-size: 0.8rem;
+        border-radius: var(--spacing-small);
+        padding: 0 var(--spacing-small);
+        border: var(--hardware-pixel) solid;
+        font-family: ui-monospace, monospace;
+      }
+      .badge[quality='meh'] {
+        color: light-dark(var(--zinc-700), var(--zinc-200));
+        border-color: var(--zinc-700);
+      }
+      .badge[quality='good'] {
+        color: light-dark(var(--sky-700), var(--sky-200));
+        border-color: var(--sky-700);
+      }
+      .badge[quality='very_good'] {
+        color: light-dark(var(--emerald-700), var(--emerald-200));
+        border-color: var(--emerald-700);
+      }
+      #props th,
+      #props td {
+        font-size: 0.95rem;
+      }
+      @media (max-width: 520px) {
+        #props th {
+          width: 110px;
+          white-space: normal;
+          word-break: break-all;
+        }
+      }
+    </style>
+  </head>
+  <body class="page">
+    <vbox class="page-main" id="main">
+      <h1><img src="../icons/logo-128.png" alt="" /><span>Media Details</span></h1>
+
+      <vbox id="loading" class="roundedbox" xalign="center" style="padding: 22px">
+        <p>Loading…</p>
+      </vbox>
+
+      <vbox id="gone" class="roundedbox" xalign="start" hidden>
+        <h2>This media is no longer available</h2>
+        <p>
+          Detected media disappears when its tab is closed or navigates to another page. Open the VideoHelper panel
+          again to see what is currently detected.
+        </p>
+        <p id="gone_reason" class="hint" hidden></p>
+      </vbox>
+
+      <hbox id="toolbar" class="roundedbox" xalign="center" wrap hidden>
+        <span id="media_title"></span>
+        <button id="button_open_source">Open source page</button>
+        <button id="button_copy" class="primary">Copy as JSON</button>
+      </hbox>
+
+      <section id="variants_card" class="card roundedbox" hidden>
+        <h2>Qualities</h2>
+        <div class="table-wrap">
+          <table id="variants">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="props_card" class="card roundedbox" hidden>
+        <h2>Properties</h2>
+        <div class="table-wrap">
+          <table id="props"><tbody></tbody></table>
+        </div>
+      </section>
+    </vbox>
+
+    <div id="toast" class="toast" hidden></div>
+    <script type="module" src="details.js"></script>
+  </body>
+</html>

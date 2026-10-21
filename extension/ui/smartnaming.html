@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Smartnaming - VideoHelper</title>
+    <link rel="icon" href="../icons/logo-32.png" />
+    <link rel="stylesheet" href="common.css" />
+    <style>
+      body {
+        --code-font: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+        --code-size: 13px;
+        --code-line: 20px;
+        --tok-comment: light-dark(hsl(0 0% 50%), hsl(0 0% 55%));
+        --tok-string: light-dark(hsl(142 72% 29%), hsl(141 70% 65%));
+        --tok-number: light-dark(hsl(26 90% 37%), hsl(31 97% 72%));
+        --tok-key: light-dark(hsl(201 96% 32%), hsl(199 95% 74%));
+        --tok-table: light-dark(hsl(262 60% 45%), hsl(262 80% 78%));
+        --tok-placeholder: light-dark(hsl(330 70% 42%), hsl(330 80% 75%));
+        --error-line: light-dark(hsl(0 85% 95%), hsl(0 60% 22%));
+      }
+      #toolbar {
+        padding: var(--spacing-medium);
+        gap: var(--spacing-medium);
+      }
+      #status {
+        display: inline-flex;
+        align-items: center;
+        gap: var(--spacing-medium);
+        padding: 0 var(--spacing-medium);
+        min-width: 0;
+        flex: 1 1 200px;
+      }
+      #status::before {
+        content: '';
+        width: 8px;
+        height: 8px;
+        border-radius: 100%;
+        background-color: var(--green-500);
+        flex-shrink: 0;
+      }
+      #status.invalid {
+        color: light-dark(var(--red-600), var(--red-500));
+      }
+      #status.invalid::before {
+        background-color: var(--red-500);
+      }
+      #docs {
+        padding: var(--spacing-large);
+        gap: var(--spacing-medium);
+      }
+      #docs h2 {
+        font-size: 1.1rem;
+      }
+      #docs h3 {
+        font-size: 1rem;
+        margin-top: var(--spacing-medium);
+      }
+      #docs code,
+      #docs pre {
+        font-family: var(--code-font);
+        font-size: 0.95em;
+      }
+      #docs pre {
+        background: light-dark(var(--neutral-100), var(--neutral-900));
+        border-radius: var(--spacing-medium);
+        padding: var(--spacing-medium) var(--spacing-large);
+        overflow-x: auto;
+      }
+      #docs table {
+        border-collapse: collapse;
+      }
+      #docs td,
+      #docs th {
+        text-align: left;
+        padding: 2px var(--spacing-large) 2px 0;
+        vertical-align: top;
+      }
+
+      /* Editor: gutter + highlighted <pre> under a transparent <textarea> */
+      #editor {
+        display: flex;
+        overflow: hidden;
+        height: max(320px, calc(100vh - 360px));
+        font-family: var(--code-font);
+        font-size: var(--code-size);
+        line-height: var(--code-line);
+      }
+      #gutter {
+        flex-shrink: 0;
+        overflow: hidden;
+        position: relative;
+        padding: 8px 0;
+        min-width: 44px;
+        text-align: right;
+        user-select: none;
+        color: var(--theme-dismiss);
+        background: light-dark(var(--neutral-50), hsl(240 5.9% 9%));
+        border-right: 1px solid var(--theme-box-border);
+        border-radius: var(--spacing-medium) 0 0 var(--spacing-medium);
+      }
+      #gutter_inner > div {
+        padding: 0 10px 0 8px;
+        height: var(--code-line);
+      }
+      #gutter_inner > div.error {
+        background: var(--error-line);
+        color: light-dark(var(--red-600), var(--red-500));
+        font-weight: bold;
+      }
+      #code_area {
+        position: relative;
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+      }
+      #highlight,
+      #code {
+        margin: 0;
+        padding: 8px 12px;
+        font: inherit;
+        line-height: inherit;
+        white-space: pre;
+        tab-size: 2;
+        letter-spacing: normal;
+        word-spacing: normal;
+      }
+      #highlight {
+        position: absolute;
+        top: 0;
+        left: 0;
+        min-width: 100%;
+        pointer-events: none;
+      }
+      #highlight .line {
+        display: block;
+        height: var(--code-line);
+        margin: 0 -12px;
+        padding: 0 12px;
+      }
+      #highlight .line.error {
+        background: var(--error-line);
+      }
+      #code {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        resize: none;
+        border: none;
+        border-radius: 0;
+        outline: none;
+        background: transparent;
+        color: transparent;
+        caret-color: light-dark(var(--neutral-900), var(--neutral-100));
+        overflow: auto;
+      }
+      #code::selection {
+        background: var(--theme-selection);
+        color: transparent;
+      }
+      .t-comment { color: var(--tok-comment); font-style: italic; }
+      .t-string { color: var(--tok-string); }
+      .t-number { color: var(--tok-number); }
+      .t-key { color: var(--tok-key); }
+      .t-table { color: var(--tok-table); font-weight: bold; }
+      .t-ph { color: var(--tok-placeholder); font-weight: bold; }
+
+      #test {
+        padding: var(--spacing-large);
+        gap: var(--spacing-medium);
+      }
+      #test h2 {
+        font-size: 1.1rem;
+      }
+      #test .fields {
+        display: grid;
+        grid-template-columns: max-content 1fr;
+        gap: var(--spacing-medium) var(--spacing-large);
+        align-items: center;
+      }
+      #test .fields input {
+        width: 100%;
+        min-width: 0;
+      }
+      #test_result {
+        font-family: var(--code-font);
+        background: light-dark(var(--neutral-100), var(--neutral-900));
+        border-radius: var(--spacing-medium);
+        padding: var(--spacing-medium) var(--spacing-large);
+        word-break: break-all;
+        user-select: text;
+      }
+      #test_result .dim {
+        opacity: 0.6;
+      }
+      #test_rule {
+        font-size: 0.9rem;
+        opacity: 0.75;
+      }
+      @media (max-width: 520px) {
+        #test .fields {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body class="page">
+    <vbox class="page-main" id="main">
+      <h1><img src="../icons/logo-128.png" alt="" /><span>Smartnaming editor</span></h1>
+
+      <hbox id="toolbar" class="roundedbox" xalign="center" wrap>
+        <span id="status">valid</span>
+        <button id="button_doc">Documentation</button>
+        <button id="button_reset">Reset</button>
+      </hbox>
+
+      <vbox id="docs" class="roundedbox" hidden>
+        <h2>How smartnaming works</h2>
+        <p>
+          When you download a video, VideoHelper builds the file name from a <em>template</em>. The default rule at the top
+          applies everywhere; add <code>[[rule]]</code> blocks to name files differently on specific websites. The first rule
+          whose <code>url</code> matches the page wins. Changes are saved automatically as soon as the rules are valid.
+        </p>
+        <h3>Placeholders</h3>
+        <table>
+          <tr><td><code>%title</code></td><td>The video title (or the page title when the video has none).</td></tr>
+          <tr><td><code>%hostname</code></td><td>The site name: <code>youtube</code> for <code>www.youtube.com</code>.</td></tr>
+          <tr><td><code>%selector</code></td><td>The text of the first element on the page matching <code>selector</code>.</td></tr>
+        </table>
+        <p>If a placeholder has no value, it is removed together with the space, dash or underscore in front of it.</p>
+        <h3>Keys</h3>
+        <table>
+          <tr><td><code>template</code></td><td>File name pattern, e.g. <code>'%hostname - %title'</code>.</td></tr>
+          <tr><td><code>max_length</code></td><td>Maximum file name length (characters, without extension).</td></tr>
+          <tr><td><code>url</code></td><td>(rules only, required) Matches when the page's host is this domain or one of its subdomains, or when the page URL contains this text.</td></tr>
+          <tr><td><code>directory</code></td><td>Sub-folder inside your download folder, e.g. <code>'shows/news'</code>.</td></tr>
+          <tr><td><code>selector</code></td><td>CSS selector used by <code>%selector</code>, e.g. <code>'h1.title'</code>.</td></tr>
+          <tr><td><code>force_doc_title</code></td><td><code>true</code> to use the page title even when the video has its own title.</td></tr>
+          <tr><td><code>replace</code></td><td>List of text replacements applied to the final name.</td></tr>
+        </table>
+        <h3>Example</h3>
+        <pre>[[rule]]
+url = 'example.com'
+template = '%hostname - %selector - %title'
+selector = 'h2.show-name'
+directory = 'example/shows'
+max_length = 120
+replace = [ { from = ' | Example TV', to = '' } ]</pre>
+        <p>
+          Strings use single quotes (taken literally) or double quotes (with escapes such as <code>\"</code>). Lines starting
+          with <code>#</code> are comments. Characters Windows doesn't allow in file names are removed automatically.
+        </p>
+      </vbox>
+
+      <div id="editor" class="roundedbox">
+        <div id="gutter"><div id="gutter_inner"></div></div>
+        <div id="code_area">
+          <pre id="highlight" aria-hidden="true"></pre>
+          <textarea id="code" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Smartnaming rules"></textarea>
+        </div>
+      </div>
+
+      <vbox id="test" class="roundedbox">
+        <h2>Try it</h2>
+        <div class="fields">
+          <label for="test_url">Page URL</label>
+          <input id="test_url" type="text" placeholder="https://www.youtube.com/watch?v=…" spellcheck="false" />
+          <label for="test_title">Video title</label>
+          <input id="test_title" type="text" placeholder="My favourite video" />
+          <label for="test_doc_title">Page title</label>
+          <input id="test_doc_title" type="text" placeholder="My favourite video - YouTube" />
+          <label for="test_selector">Selector text</label>
+          <input id="test_selector" type="text" placeholder="(text matched by the rule's selector)" />
+        </div>
+        <p id="test_result"></p>
+        <p id="test_rule"></p>
+      </vbox>
+    </vbox>
+
+    <div id="toast" class="toast" hidden></div>
+    <script type="module" src="smartnaming.js"></script>
+  </body>
+</html>

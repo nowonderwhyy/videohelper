@@ -1,0 +1,15 @@
+# Written by helper\install.bat for this PC (local paths)
+helper/config.json
+helper/videohelper_host.bat
+helper/com.videohelper.local.json
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store

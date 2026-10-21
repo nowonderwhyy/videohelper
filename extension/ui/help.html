@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Help - VideoHelper</title>
+    <link rel="icon" href="../icons/logo-32.png" />
+    <link rel="stylesheet" href="common.css" />
+    <style>
+      .page-main > section {
+        padding: var(--spacing-large) var(--spacing-x-large);
+        display: flex;
+        flex-direction: column;
+        gap: var(--spacing-medium);
+      }
+      .page-main h2 {
+        font-size: 1.25rem;
+        font-weight: 600;
+        scroll-margin-top: var(--spacing-large);
+      }
+      .page-main h3 {
+        font-size: 1.05rem;
+        font-weight: 600;
+        margin-top: var(--spacing-medium);
+      }
+      .page-main ul,
+      .page-main ol {
+        padding-left: 1.6em;
+        display: flex;
+        flex-direction: column;
+        gap: var(--spacing-small);
+      }
+      .page-main code,
+      .page-main kbd {
+        font-family: ui-monospace, monospace;
+        font-size: 0.95em;
+      }
+      .page-main kbd {
+        border: 1px solid var(--theme-control-border);
+        border-bottom-width: 2px;
+        border-radius: 4px;
+        padding: 0 4px;
+        background: var(--theme-control-bg);
+      }
+      .page-main pre {
+        font-family: ui-monospace, monospace;
+        background: light-dark(var(--neutral-100), var(--neutral-900));
+        border-radius: var(--spacing-medium);
+        padding: var(--spacing-medium) var(--spacing-large);
+        overflow-x: auto;
+      }
+      #toc {
+        columns: 2 220px;
+        display: block;
+        padding-left: 1.4em;
+      }
+      #toc li {
+        margin-bottom: var(--spacing-small);
+      }
+      table.actions {
+        border-collapse: collapse;
+        width: 100%;
+      }
+      table.actions td {
+        padding: var(--spacing-small) var(--spacing-large) var(--spacing-small) 0;
+        border-bottom: var(--hardware-pixel) solid var(--theme-box-border);
+        vertical-align: top;
+      }
+      table.actions tr:last-child td {
+        border-bottom-style: none;
+      }
+      table.actions td:first-child {
+        white-space: nowrap;
+        font-weight: 500;
+      }
+      .ico {
+        display: inline-flex;
+        vertical-align: middle;
+        width: 16px;
+        height: 16px;
+        margin-right: 4px;
+      }
+      .ico svg {
+        width: 16px;
+        height: 16px;
+      }
+      .lead {
+        font-size: 1.1rem;
+      }
+      .footer {
+        opacity: 0.6;
+        text-align: center;
+        font-size: 0.9rem;
+      }
+    </style>
+  </head>
+  <body class="page">
+    <vbox class="page-main" id="main">
+      <h1><img src="../icons/logo-128.png" alt="" /><span>VideoHelper Help</span></h1>
+
+      <section class="roundedbox">
+        <p class="lead">
+          VideoHelper finds the videos playing in your browser and downloads them <strong>on this PC</strong>. The browser
+          extension spots the media; a small local helper program (yt-dlp + ffmpeg) does the downloading, merging and
+          converting. Nothing is sent to any VideoHelper server — there isn't one.
+        </p>
+        <ol id="toc">
+          <li><a href="#getting-started">Getting started</a></li>
+          <li><a href="#helper">The local helper</a></li>
+          <li><a href="#detection">How detection works</a></li>
+          <li><a href="#panel">The panel and its buttons</a></li>
+          <li><a href="#actions">Download actions</a></li>
+          <li><a href="#smartnaming">Smartnaming</a></li>
+          <li><a href="#shortcuts">Keyboard shortcuts</a></li>
+          <li><a href="#troubleshooting">Troubleshooting</a></li>
+          <li><a href="#privacy">Privacy</a></li>
+        </ol>
+      </section>
+
+      <section class="roundedbox" id="getting-started">
+        <h2>Getting started</h2>
+        <ol>
+          <li>Install the local helper once: double-click <code>helper\install.bat</code> in the VideoHelper folder (see below).</li>
+          <li>Open a page with a video and start playing it (skip any ads).</li>
+          <li>Click the VideoHelper button in the toolbar. The icon turns from grey to blue and shows a counter when media is found.</li>
+          <li>Pick a quality if there are several, then press <strong>Download</strong>. Progress appears right in the panel.</li>
+          <li>When it's done, use <strong>Play</strong> or the folder button to open the file.</li>
+        </ol>
+      </section>
+
+      <section class="roundedbox" id="helper">
+        <h2>The local helper</h2>
+        <p>
+          Browsers don't let extensions run programs, so VideoHelper talks to a small Python program on your PC through the
+          browser's "native messaging" channel. The helper runs <a href="https://github.com/yt-dlp/yt-dlp" target="_blank" rel="noopener">yt-dlp</a>
+          and <a href="https://ffmpeg.org" target="_blank" rel="noopener">ffmpeg</a> to download streams, join video and
+          audio, extract MP3s and save files into your download folder. It only runs while the browser needs it.
+        </p>
+        <h3>Install</h3>
+        <ol>
+          <li>Make sure Python 3, yt-dlp and ffmpeg are installed (the installer checks and tells you what is missing).</li>
+          <li>Double-click <code>helper\install.bat</code>. It registers the helper for Brave, Chrome and Edge for your Windows user only (no admin rights needed).</li>
+          <li>Restart the browser if it was open, then open the VideoHelper panel → <strong>Settings</strong>. The <strong>Local helper</strong> section should say <em>Connected</em> and list the yt-dlp and ffmpeg versions.</li>
+        </ol>
+        <h3>Update or remove</h3>
+        <ul>
+          <li>Sites change often. If downloads from a site start failing, use <strong>Settings → Local helper → Update yt-dlp</strong>.</li>
+          <li>To remove the helper, run <code>helper\uninstall.bat</code>. Your downloaded files are not touched.</li>
+        </ul>
+      </section>
+
+      <section class="roundedbox" id="detection">
+        <h2>How detection works</h2>
+        <ul>
+          <li>
+            <strong>Network sniffing.</strong> The extension watches the requests a page makes and recognises video and
+            audio files (MP4, WebM, MP3…), HLS playlists (<span class="tag">hls</span><span class="tag">m3u8</span>) and DASH
+            manifests (<span class="tag">mpd</span>). Direct files are tagged <span class="tag">http</span>. It reads
+            playlists to list every available quality.
+          </li>
+          <li>
+            <strong>Site analysis.</strong> On sites yt-dlp knows (YouTube, Vimeo, X/Twitter, TikTok, Instagram, Reddit,
+            Twitch and many more) the helper analyses the page itself and lists the formats it finds
+            (<span class="tag">fmt</span>).
+          </li>
+          <li>Tiny files (ads, sounds, previews) are ignored. You can change the minimum size in Settings.</li>
+          <li>Videos protected with DRM are marked <strong>⚠️ DRM</strong> and can't be downloaded.</li>
+        </ul>
+      </section>
+
+      <section class="roundedbox" id="panel">
+        <h2>The panel and its buttons</h2>
+        <p>Each detected video shows a preview, its duration and size, the file name (click it to rename) and a quality selector.</p>
+        <table class="actions">
+          <tr><td><span class="ico" data-icon="settings"></span>Settings</td><td>Download folder, quality, MKV, notifications, history, appearance, the local helper status, and more.</td></tr>
+          <tr><td>No video?</td><td>Tips for when nothing is detected, plus <strong>Force detection</strong> and <strong>Scan page with yt-dlp</strong>.</td></tr>
+          <tr><td><span class="ico" data-icon="history"></span>History</td><td>Opens your download history (only if you enabled it).</td></tr>
+          <tr><td><span class="ico" data-icon="folder"></span>Download folder</td><td>Opens the folder where files are saved.</td></tr>
+          <tr><td><span class="ico" data-icon="trash"></span>Clear</td><td>Clears finished downloads from the panel (files stay on disk).</td></tr>
+          <tr><td><span class="ico" data-icon="popup"></span>/<span class="ico" data-icon="sidebar"></span> Popup / Sidebar</td><td>Show the panel as a popup or in the browser's side panel.</td></tr>
+          <tr><td><span class="ico" data-icon="stop"></span>Stop</td><td>Cancels a download. For live streams it stops recording and keeps what was recorded.</td></tr>
+          <tr><td><span class="ico" data-icon="play"></span>Play / <span class="ico" data-icon="folder"></span></td><td>Opens a finished file in your default player, or shows it in its folder.</td></tr>
+          <tr><td><span class="ico" data-icon="retry"></span>Retry</td><td>Downloads the same media again.</td></tr>
+          <tr><td><span class="ico" data-icon="not_playing"></span>Not playing?</td><td>Re-encodes the file to a widely compatible MP4 (H.264/AAC) next to the original.</td></tr>
+        </table>
+      </section>
+
+      <section class="roundedbox" id="actions">
+        <h2>Download actions</h2>
+        <p>The big button runs your default action. The menu next to it offers every action, and lets you change the default (for all sites or just the current one).</p>
+        <table class="actions">
+          <tr><td><span class="ico" data-icon="download"></span>Download</td><td>Saves audio and video into your download folder as MP4 (or MKV if you prefer it in Settings).</td></tr>
+          <tr><td><span class="ico" data-icon="download_as"></span>Download As…</td><td>Asks where to save the file and under which name.</td></tr>
+          <tr><td><span class="ico" data-icon="audio"></span>Audio</td><td>Saves only the sound, as MP3 or M4A (Settings → Downloads).</td></tr>
+          <tr><td><span class="ico" data-icon="copy"></span>Copy URL</td><td>Copies the media address to the clipboard, e.g. to use in another program.</td></tr>
+          <tr><td>Always …</td><td>"Always Download As…", "Always audio only for this website" and "Always copy URL" make that action the default.</td></tr>
+          <tr><td>Smartnaming</td><td>Opens the file-naming rules editor.</td></tr>
+          <tr><td>Details</td><td>Shows everything VideoHelper knows about the media (URLs, qualities, headers).</td></tr>
+        </table>
+      </section>
+
+      <section class="roundedbox" id="smartnaming">
+        <h2>Smartnaming</h2>
+        <p>
+          Smartnaming decides file names. By default files are named after the video title. In the
+          <a href="smartnaming.html">Smartnaming editor</a> you can write rules per website, for example:
+        </p>
+        <pre>[[rule]]
+url = 'example.com'
+template = '%hostname - %title'
+directory = 'example'</pre>
+        <p><code>%title</code>, <code>%hostname</code> and <code>%selector</code> are replaced when the file is saved. The editor has full documentation and a "Try it" box.</p>
+      </section>
+
+      <section class="roundedbox" id="shortcuts">
+        <h2>Keyboard shortcuts</h2>
+        <ul>
+          <li><kbd>Alt</kbd> + <kbd>↑</kbd> — open the VideoHelper panel.</li>
+          <li><kbd>Alt</kbd> + <kbd>↓</kbd> — run the default action on the main video of the current tab.</li>
+          <li>Right-click a page to reach the same commands (can be turned off in Settings → Behavior).</li>
+        </ul>
+        <p>Change the shortcuts at <code>brave://extensions/shortcuts</code> (or <code>chrome://extensions/shortcuts</code>).</p>
+      </section>
+
+      <section class="roundedbox" id="troubleshooting">
+        <h2>Troubleshooting</h2>
+        <h3>Nothing is detected</h3>
+        <ul>
+          <li>Start playing the video and skip ads — many sites only load the real video when it plays.</li>
+          <li>Click <strong>No video?</strong> → <strong>Force detection</strong> to reload the page with a fresh cache.</li>
+          <li>Click <strong>Scan page with yt-dlp</strong> to let the helper analyse the page directly.</li>
+        </ul>
+        <h3>"Local helper not connected"</h3>
+        <ul>
+          <li>Run <code>helper\install.bat</code> again and restart the browser.</li>
+          <li>Check that the extension was loaded from the VideoHelper folder (its ID must stay the same; the helper only answers that ID).</li>
+        </ul>
+        <h3>A download fails</h3>
+        <ul>
+          <li>Update yt-dlp from Settings — site changes are the most common cause.</li>
+          <li>Some sites need you to be signed in; VideoHelper passes your cookies for that site to the helper so it sees what you see. On YouTube your cookies are only used when a video needs a login (age-restricted, members-only, private), because signed-in requests often get no downloadable formats.</li>
+          <li>If the panel shows an analysis error, press <strong>Try again</strong> to analyse the page from scratch.</li>
+          <li>Use the error's <strong>Copy details</strong> button to keep the error log.</li>
+        </ul>
+        <h3>DRM</h3>
+        <p>Paid streaming services protect videos with DRM (Widevine, PlayReady, FairPlay). VideoHelper does not and will not download those.</p>
+        <h3>YouTube</h3>
+        <p>YouTube works through the local helper (yt-dlp). If YouTube downloads get blocked, turn on <strong>Settings → YouTube → Throttle</strong> and try again later.</p>
+      </section>
+
+      <section class="roundedbox" id="privacy">
+        <h2>Privacy</h2>
+        <ul>
+          <li>Everything stays on this PC: settings, smartnaming rules and history live in the browser's local extension storage; files go to your folder.</li>
+          <li>The only network traffic is the normal requests to the video sites themselves (made by your browser and the helper).</li>
+          <li>Download history is off unless you turn it on, and you can clear it any time.</li>
+        </ul>
+        <p>Use VideoHelper only for content you have the right to download.</p>
+      </section>
+
+      <p class="footer">VideoHelper <span id="version"></span></p>
+    </vbox>
+    <script type="module" src="help.js"></script>
+  </body>
+</html>

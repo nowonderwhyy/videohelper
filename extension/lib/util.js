@@ -1,0 +1,108 @@
+// Small helpers shared by background and UI code.
+
+export function formatBytes(bytes) {
+  if (bytes == null || !isFinite(bytes) || bytes < 0) return '';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  let n = bytes;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  const digits = n >= 100 || i === 0 ? 0 : n >= 10 ? 1 : 2;
+  return `${n.toFixed(digits)} ${units[i]}`;
+}
+
+export function formatSpeed(bytesPerSec) {
+  if (!bytesPerSec) return '';
+  return `${formatBytes(bytesPerSec)}/s`;
+}
+
+export function formatBitrate(bitsPerSec) {
+  if (!bitsPerSec) return '';
+  if (bitsPerSec >= 1e6) return `${(bitsPerSec / 1e6).toFixed(1)} Mbps`;
+  return `${Math.round(bitsPerSec / 1e3)} kbps`;
+}
+
+export function formatDuration(seconds) {
+  if (seconds == null || !isFinite(seconds) || seconds <= 0) return '';
+  const s = Math.round(seconds);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const pad = (x) => String(x).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
+}
+
+export function formatEta(seconds) {
+  if (seconds == null || !isFinite(seconds) || seconds <= 0) return '';
+  return formatDuration(seconds);
+}
+
+export function hostnameOf(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
+  }
+}
+
+// "www.youtube.com" -> "youtube.com"
+export function baseDomain(hostname) {
+  if (!hostname) return '';
+  const parts = hostname.split('.');
+  if (parts.length <= 2) return hostname;
+  const twoPartTlds = ['co.uk', 'com.au', 'co.jp', 'com.br', 'co.in', 'co.kr', 'com.tr', 'com.mx', 'co.nz', 'org.uk'];
+  const last2 = parts.slice(-2).join('.');
+  if (twoPartTlds.includes(last2)) return parts.slice(-3).join('.');
+  return last2;
+}
+
+export function faviconUrl(pageUrl, size = 32) {
+  // Chrome's built-in favicon cache (needs the "favicon" permission in some builds); fall back gracefully.
+  try {
+    const u = new URL(chrome.runtime.getURL('/_favicon/'));
+    u.searchParams.set('pageUrl', pageUrl);
+    u.searchParams.set('size', String(size));
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+// Stable 53-bit string hash (cyrb53).
+export function hashString(str, seed = 0) {
+  let h1 = 0xdeadbeef ^ seed;
+  let h2 = 0x41c6ce57 ^ seed;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+export function randomId(prefix = '') {
+  return `${prefix}${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function qualityClass(height) {
+  if (!height) return null;
+  if (height < 1080) return 'meh';
+  if (height === 1080) return 'good';
+  return 'very_good';
+}
+
+export function debounce(fn, ms) {
+  let t = null;
+  return (...args) => {
+    clearTimeout(t);
+    t = setTimeout(() => fn(...args), ms);
+  };
+}
+
+export function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}

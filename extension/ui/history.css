@@ -1,0 +1,191 @@
+#main > .notice {
+  padding: var(--spacing-large);
+  gap: var(--spacing-medium);
+}
+#main > .notice code {
+  font-family: ui-monospace, monospace;
+  font-size: 0.95em;
+}
+
+#history_controls {
+  padding: var(--spacing-medium);
+  gap: var(--spacing-medium);
+}
+#input_filter {
+  min-width: 180px;
+  flex: 1 1 180px;
+  max-width: 320px;
+}
+#span_count {
+  opacity: 0.7;
+  font-size: 0.9rem;
+}
+
+#history_empty {
+  padding: var(--spacing-x-large);
+  opacity: 0.8;
+}
+
+#history_list {
+  gap: var(--spacing-large);
+}
+
+.day-group {
+  gap: var(--spacing-small);
+}
+.day-group > h2 {
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.65;
+  padding: 0 var(--spacing-small);
+}
+.day-group > .entries {
+  display: flex;
+  flex-direction: column;
+}
+
+.entry {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--spacing-medium) var(--spacing-large);
+  padding: var(--spacing-medium) var(--spacing-large) var(--spacing-medium) var(--spacing-medium);
+  border-bottom: var(--hardware-pixel) solid var(--theme-box-border);
+}
+.entry:last-child {
+  border-bottom-style: none;
+}
+
+.entry .thumb {
+  width: calc(48px * 16 / 9);
+  height: 48px;
+  border-radius: var(--spacing-medium);
+  border: 1px solid var(--theme-box-border);
+  background-color: black;
+  background-size: cover;
+  background-position: center;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.entry .thumb.no-image {
+  background-color: light-dark(var(--neutral-200), var(--neutral-800));
+}
+.entry .thumb.no-image img {
+  width: 20px;
+  height: 20px;
+}
+
+.entry .info {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.entry .filename {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+.entry .meta {
+  font-size: 0.85rem;
+  opacity: 0.7;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+.entry .missing-chip {
+  display: inline-block;
+  font-size: 0.7rem;
+  padding: 0 4px;
+  margin-left: var(--spacing-medium);
+  border-radius: 3px;
+  border: var(--hardware-pixel) solid var(--orange-500);
+  color: var(--orange-500);
+  text-transform: uppercase;
+  font-family: ui-monospace, monospace;
+  vertical-align: middle;
+}
+
+.entry .actions {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-small);
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.origin {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-medium);
+  max-width: 180px;
+}
+.origin .favicon {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--spacing-small);
+  background-color: white;
+  background-repeat: no-repeat;
+  background-size: 16px 16px;
+  background-position: center;
+  flex-shrink: 0;
+}
+.origin span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Green Play + Folder pill, same as the panel's completed rows */
+.combo {
+  display: inline-flex;
+  margin-left: var(--spacing-small);
+}
+.combo > button {
+  --theme-control-bg-hover: light-dark(var(--green-500), var(--green-600));
+  --theme-control-bg: light-dark(var(--green-600), var(--green-500));
+  --theme-control-border: var(--green-800);
+  color: var(--theme-colored-fg);
+  border-radius: 0;
+  border-width: 1px;
+}
+.combo > button:first-child {
+  border-radius: 100px 0 0 100px;
+  border-right-width: 0;
+  padding-left: var(--spacing-large);
+}
+.combo > button:last-child {
+  border-radius: 0 100px 100px 0;
+  padding-right: var(--spacing-large);
+}
+
+.entry.missing .thumb,
+.entry.missing .info {
+  opacity: 0.45;
+}
+.entry.missing .needs-file {
+  opacity: 0.3;
+  pointer-events: none;
+}
+
+@media (max-width: 520px) {
+  .entry .thumb {
+    width: calc(36px * 16 / 9);
+    height: 36px;
+  }
+  .entry .actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .origin {
+    max-width: 130px;
+    margin-right: auto;
+  }
+}

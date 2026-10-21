@@ -1,0 +1,68 @@
+{
+  "manifest_version": 3,
+  "name": "VideoHelper",
+  "short_name": "VideoHelper",
+  "version": "1.0.0",
+  "description": "Download videos from the web. Detection happens in the browser, downloading happens locally on your PC.",
+  "author": "Paul Konetski",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuq1lk22xBTT4SL9JbpD5L3XVOnZ0tVSR4hATOoLs35GKO6qNW7OrzF+XMlZfuF3nHw/aEvQKAPLcXSa6bnd6Kd6mUlqi0leSOP4mIt8an4D5N1jOXfZLl/G0Q2jIzZNPY88Q3KCeTLy8v0hPQ1A/P+hSMimUMA8fSuu6DNyuge+oz3AmyGjaA1UuYp2qgVjy78wDkGGHNPU9k9qz8E7w3kqU5JnyWjDswBSo8jx6KIrQXMiyrTORmasdeXL0NxHkuENZxGxShtFOK7ZSanYg1e2WTWmCpxbNsUX0rsrRUJ48eLWQfjtRKhfHRGAOpLYZdEJtPGUgRNerp2w3fV8uwwIDAQAB",
+  "icons": {
+    "16": "icons/logo-16.png",
+    "32": "icons/logo-32.png",
+    "48": "icons/logo-48.png",
+    "128": "icons/logo-128.png"
+  },
+  "action": {
+    "default_icon": {
+      "16": "icons/logo-grey-16.png",
+      "32": "icons/logo-grey-32.png",
+      "48": "icons/logo-grey-48.png",
+      "128": "icons/logo-grey-128.png"
+    },
+    "default_title": "VideoHelper",
+    "default_popup": "ui/panel.html"
+  },
+  "side_panel": {
+    "default_path": "ui/sidebar.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Up",
+        "mac": "Ctrl+Shift+Up"
+      }
+    },
+    "default-action": {
+      "description": "Execute default action on the main video",
+      "suggested_key": {
+        "default": "Alt+Down",
+        "mac": "Ctrl+Shift+Down"
+      }
+    }
+  },
+  "permissions": [
+    "tabs",
+    "nativeMessaging",
+    "sidePanel",
+    "webRequest",
+    "webNavigation",
+    "scripting",
+    "declarativeNetRequestWithHostAccess",
+    "storage",
+    "notifications",
+    "contextMenus",
+    "unlimitedStorage",
+    "cookies",
+    "offscreen",
+    "clipboardWrite",
+    "favicon"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "minimum_chrome_version": "116"
+}

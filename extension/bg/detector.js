@@ -1,0 +1,772 @@
+// Media detection: sniffs network responses for video/audio files and HLS/DASH manifests,
+// asks the local helper (yt-dlp) to analyse pages of supported sites, enriches media with
+// page title / thumbnail / smartnaming, and requests previews.
+
+import { state, getTab, broadcast, sendPreview, readyPromise } from './state.js';
+import { native } from './native.js';
+import { isHlsMaster, parseHlsMaster, parseHlsMedia, parseDash, hlsVariants, dashVariants, probeVariants, pickVariant } from './manifests.js';
+import { hashString, hostnameOf } from '../lib/util.js';
+import { parseSmartnaming, findRule, applySmartnaming, sanitizeFilename, sanitizeSubdir, DEFAULT_SMARTNAMING_SOURCE } from '../lib/smartnaming.js';
+
+// ---- Classification -----------------------------------------------------------
+
+const HLS_TYPES = new Set(['application/vnd.apple.mpegurl', 'application/x-mpegurl', 'audio/mpegurl', 'audio/x-mpegurl', 'application/mpegurl', 'vnd.apple.mpegurl']);
+const DASH_TYPES = new Set(['application/dash+xml']);
+const SEGMENT_TYPES = new Set(['video/mp2t', 'video/iso.segment', 'audio/mp2t', 'video/vnd.dlna.mpeg-tts', 'audio/aac', 'text/vtt']);
+const MEDIA_EXT = /\.(mp4|m4v|webm|mkv|mov|flv|avi|wmv|3gp|ogv|mp3|m4a|ogg|oga|opus|wav|flac)$/i;
+const SEGMENT_EXT = /\.(ts|m4s|m4f|m4v_\d+|cmfv|cmfa|aac|vtt|webvtt|key|srt|ttml|dfxp)$/i;
+const CT_EXT = {
+  'video/mp4': 'mp4', 'video/webm': 'webm', 'video/x-matroska': 'mkv', 'video/quicktime': 'mov', 'video/x-flv': 'flv',
+  'video/x-msvideo': 'avi', 'video/x-ms-wmv': 'wmv', 'video/3gpp': '3gp', 'video/ogg': 'ogv', 'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/ogg': 'ogg', 'audio/opus': 'opus', 'audio/webm': 'webm',
+  'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/flac': 'flac', 'audio/x-flac': 'flac',
+};
+const AUDIO_EXT = new Set(['mp3', 'm4a', 'ogg', 'oga', 'opus', 'wav', 'flac']);
+
+// Ad / tracking / segment hosts we never report.
+const BLOCKED_HOSTS = [
+  'googlevideo.com', 'doubleclick.net', 'googlesyndication.com', '2mdn.net', 'imasdk.googleapis.com', 'googleadservices.com',
+  'adnxs.com', 'advertising.com', 'moatads.com', 'spotxchange.com', 'springserve.com', 'teads.tv', 'innovid.com', 'tremorhub.com',
+  'adsrvr.org', 'serving-sys.com', 'flashtalking.com', 'jwpltx.com', 'scorecardresearch.com', 'amazon-adsystem.com', 'adform.net',
+  'smartadserver.com', 'pubmatic.com', 'rubiconproject.com', 'criteo.com', 'outbrain.com', 'taboola.com',
+];
+
+function isBlockedHost(host) {
+  return BLOCKED_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+}
+
+// Pages yt-dlp handles better than network sniffing (titles, separate audio/video, signatures).
+const PROBE_SITES = [
+  /^https?:\/\/(www\.|m\.|music\.)?youtube\.com\/(watch\?|shorts\/|live\/)/i,
+  /^https?:\/\/youtu\.be\/[\w-]+/i,
+  /^https?:\/\/(www\.)?vimeo\.com\/(\d+|channels\/[^/]+\/\d+|[^/]+\/\d+)/i,
+  /^https?:\/\/player\.vimeo\.com\/video\/\d+/i,
+  /^https?:\/\/(www\.)?dailymotion\.com\/video\//i,
+  /^https?:\/\/(www\.|mobile\.)?(twitter|x)\.com\/[^/]+\/status\/\d+/i,
+  /^https?:\/\/(www\.|m\.)?tiktok\.com\/@[^/]+\/video\/\d+/i,
+  /^https?:\/\/(www\.)?instagram\.com\/(p|reel|reels|tv)\/[\w-]+/i,
+  /^https?:\/\/(www\.|m\.|web\.)?facebook\.com\/(.+\/videos\/|watch\/?\?v=|reel\/|share\/v\/)/i,
+  /^https?:\/\/fb\.watch\//i,
+  /^https?:\/\/(www\.|old\.)?reddit\.com\/r\/[^/]+\/comments\//i,
+  /^https?:\/\/(www\.)?twitch\.tv\/(videos\/\d+|[^/]+\/clip\/)/i,
+  /^https?:\/\/clips\.twitch\.tv\//i,
+  /^https?:\/\/soundcloud\.com\/[^/]+\/[^/?]+/i,
+  /^https?:\/\/(www\.)?bilibili\.(com|tv)\/(video\/|[a-z]{2}\/video\/)/i,
+  /^https?:\/\/(www\.)?streamable\.com\/[\w]+/i,
+  /^https?:\/\/(www\.)?rumble\.com\/v[\w-]+/i,
+  /^https?:\/\/[^/]+\.bandcamp\.com\/track\//i,
+  /^https?:\/\/(www\.)?ted\.com\/talks\//i,
+  /^https?:\/\/(www\.)?archive\.org\/details\//i,
+  /^https?:\/\/(www\.)?odysee\.com\/@/i,
+  /^https?:\/\/(www\.)?(vk\.com|vkvideo\.ru)\/(video|clip)/i,
+  /^https?:\/\/(www\.)?ok\.ru\/video\/\d+/i,
+  /^https?:\/\/(www\.)?kick\.com\/[^/]+\/(videos|clips)\//i,
+  /^https?:\/\/(www\.)?loom\.com\/share\//i,
+  /^https?:\/\/(www\.)?mixcloud\.com\/[^/]+\/[^/]+/i,
+];
+
+export function isProbeSite(url) {
+  return PROBE_SITES.some((re) => re.test(url || ''));
+}
+
+// Hosts whose sniffed traffic is only fragments; rely on the yt-dlp probe instead.
+function sniffingUseless(pageUrl) {
+  const h = hostnameOf(pageUrl);
+  return /(^|\.)(youtube\.com|youtu\.be|tiktok\.com|instagram\.com|facebook\.com|soundcloud\.com)$/i.test(h);
+}
+
+// ---- Request headers (Referer / Origin / Cookie of media requests) -------------
+
+const requestHeaders = new Map(); // requestId -> {referer, origin, cookie, ua}
+
+function rememberRequestHeaders(details) {
+  const h = {};
+  for (const { name, value } of details.requestHeaders || []) {
+    const n = name.toLowerCase();
+    if (n === 'referer') h.referer = value;
+    else if (n === 'origin') h.origin = value;
+    else if (n === 'cookie') h.cookie = value;
+    else if (n === 'user-agent') h.ua = value;
+  }
+  requestHeaders.set(details.requestId, h);
+  if (requestHeaders.size > 3000) {
+    const first = requestHeaders.keys().next().value;
+    requestHeaders.delete(first);
+  }
+}
+
+function header(details, name) {
+  const n = name.toLowerCase();
+  return details.responseHeaders?.find((x) => x.name.toLowerCase() === n)?.value || '';
+}
+
+// ---- Response sniffing ---------------------------------------------------------
+
+function classify(details) {
+  let u;
+  try {
+    u = new URL(details.url);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (isBlockedHost(u.hostname)) return null;
+  const ct = header(details, 'content-type').split(';')[0].trim().toLowerCase();
+  const path = decodeURIComponent(u.pathname).toLowerCase();
+  if (HLS_TYPES.has(ct) || path.endsWith('.m3u8') || path.endsWith('.m3u')) return { type: 'hls', ct };
+  if (DASH_TYPES.has(ct) || path.endsWith('.mpd')) return { type: 'dash', ct };
+  if (SEGMENT_TYPES.has(ct) || SEGMENT_EXT.test(path)) return null;
+  // Byte-range fragment URLs (Facebook/Instagram DASH, YouTube) are not whole files.
+  if (/[?&](bytestart|byteend|range)=/i.test(u.search)) return null;
+  if (/\/(seg|segment|frag|fragment|chunk)[-_]?\d+/i.test(path) && !MEDIA_EXT.test(path)) return null;
+  const extMatch = MEDIA_EXT.exec(path);
+  const isOctet = ct === '' || ct.includes('octet-stream') || ct === 'binary/octet-stream';
+  if ((ct.startsWith('video/') || ct.startsWith('audio/')) && !ct.includes('mpegurl')) {
+    return { type: 'http', ct, ext: CT_EXT[ct] || extMatch?.[1]?.toLowerCase() || (ct.startsWith('audio') ? 'mp3' : 'mp4') };
+  }
+  if (extMatch && isOctet) return { type: 'http', ct, ext: extMatch[1].toLowerCase() };
+  return null;
+}
+
+function totalSize(details) {
+  const cr = header(details, 'content-range');
+  const m = /\/(\d+)\s*$/.exec(cr);
+  if (m) return parseInt(m[1], 10);
+  if (details.statusCode === 200) {
+    const cl = parseInt(header(details, 'content-length'), 10);
+    if (cl > 0) return cl;
+  }
+  return null;
+}
+
+function normalizeHttpKey(url) {
+  try {
+    const u = new URL(url);
+    for (const p of ['range', 'bytestart', 'byteend', 'start', 'end', '_', 'cb', 't']) u.searchParams.delete(p);
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
+function stripQuery(url) {
+  const i = url.indexOf('?');
+  return i < 0 ? url : url.slice(0, i);
+}
+
+async function onResponse(details) {
+  if (details.tabId < 0) return; // our own requests and service workers
+  if (details.statusCode !== 200 && details.statusCode !== 206) return;
+  const c = classify(details);
+  if (!c) return;
+  await readyPromise;
+  const headers = requestHeaders.get(details.requestId) || {};
+  let tabInfo;
+  try {
+    tabInfo = await chrome.tabs.get(details.tabId);
+  } catch {
+    return;
+  }
+  const tab = getTab(details.tabId);
+  tab.url = tabInfo.url || tab.url;
+  tab.title = tabInfo.title || tab.title;
+  tab.favicon_url = tabInfo.favIconUrl || tab.favicon_url;
+  tab.incognito = !!tabInfo.incognito;
+  if (sniffingUseless(tab.url) && c.type === 'http') return;
+
+  const base = {
+    tab_id: details.tabId,
+    page_url: tab.url,
+    frame_url: details.documentUrl || details.initiator || null,
+    headers: {
+      Referer: headers.referer || details.documentUrl || tab.url || undefined,
+      Origin: headers.origin || undefined,
+      'User-Agent': headers.ua || navigator.userAgent,
+    },
+    cookie_header: headers.cookie || null,
+    incognito: tab.incognito,
+  };
+
+  if (c.type === 'http') {
+    if (underManifestDir(tab, details.url)) return; // a segment of a stream we already list
+    return addHttpMedia(tab, details, c, base);
+  }
+  registerManifestDir(tab, details.url);
+  if (c.type === 'hls') return addHlsMedia(tab, details.url, base);
+  if (c.type === 'dash') return addDashMedia(tab, details.url, base);
+}
+
+// Segments of HLS/DASH streams are often plain .mp4/.m4v files. Anything below the folder of a
+// detected manifest is treated as a segment, not as a separate video.
+function dirOf(url) {
+  try {
+    const u = new URL(url);
+    const path = u.pathname.slice(0, u.pathname.lastIndexOf('/') + 1);
+    if (path.split('/').filter(Boolean).length < 1) return null; // never claim a whole host
+    return `${u.origin}${path}`;
+  } catch {
+    return null;
+  }
+}
+
+function registerManifestDir(tab, url) {
+  const dir = dirOf(url);
+  if (!dir) return;
+  tab.manifestDirs ??= [];
+  if (tab.manifestDirs.includes(dir)) return;
+  tab.manifestDirs.push(dir);
+  let changed = false;
+  for (const [hash, m] of tab.media) {
+    if (m.type === 'http' && m.url.startsWith(dir)) {
+      tab.media.delete(hash);
+      changed = true;
+    }
+  }
+  if (changed) broadcast();
+}
+
+function underManifestDir(tab, url) {
+  return (tab.manifestDirs || []).some((d) => url.startsWith(d));
+}
+
+function addHttpMedia(tab, details, c, base) {
+  const size = totalSize(details);
+  const minBytes = (state.settings.min_file_size_kb || 0) * 1024;
+  if (size != null && size < minBytes) return;
+  const key = normalizeHttpKey(details.url);
+  const hash = hashString(`${tab.id}|http|${key}`);
+  const existing = tab.media.get(hash);
+  if (existing) {
+    if (size && !existing.size) {
+      existing.size = size;
+      existing.variants[0].size = size;
+      broadcast();
+    }
+    return;
+  }
+  const audio = AUDIO_EXT.has(c.ext) || (c.ct || '').startsWith('audio/');
+  const media = newMedia(hash, {
+    ...base,
+    type: 'http',
+    url: details.url,
+    mime: c.ct,
+    extension: c.ext,
+    size,
+    audio_source: audio,
+    variants: [{ label: c.ext, height: null, size, format: null, demuxer: c.ext, audio_only: audio }],
+  });
+  addMedia(tab, media);
+}
+
+const inflight = new Map(); // url -> promise
+
+async function fetchManifest(url, base) {
+  if (inflight.has(url)) return inflight.get(url);
+  const p = (async () => {
+    const ruleId = await addHeaderRule(url, base.headers);
+    try {
+      const res = await fetch(url, { credentials: 'include', cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      return { text, finalUrl: res.url || url };
+    } finally {
+      if (ruleId) chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+    }
+  })();
+  inflight.set(url, p);
+  p.finally(() => setTimeout(() => inflight.delete(url), 2000));
+  return p;
+}
+
+let nextRuleId = 1000;
+async function addHeaderRule(url, headers) {
+  const host = hostnameOf(url);
+  if (!host) return null;
+  const requestHeaders = [];
+  if (headers?.Referer) requestHeaders.push({ header: 'referer', operation: 'set', value: headers.Referer });
+  if (headers?.Origin) requestHeaders.push({ header: 'origin', operation: 'set', value: headers.Origin });
+  if (!requestHeaders.length) return null;
+  const id = nextRuleId++;
+  if (nextRuleId > 100000) nextRuleId = 1000;
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [id],
+      addRules: [{
+        id,
+        priority: 1,
+        action: { type: 'modifyHeaders', requestHeaders },
+        condition: { requestDomains: [host], tabIds: [chrome.tabs.TAB_ID_NONE], resourceTypes: ['xmlhttprequest', 'other'] },
+      }],
+    });
+    return id;
+  } catch (e) {
+    console.warn('header rule failed', e);
+    return null;
+  }
+}
+
+function isChildOfMaster(tab, url) {
+  return tab.children.has(url) || tab.children.has(stripQuery(url));
+}
+
+function markChildren(tab, urls) {
+  for (const u of urls) {
+    if (!u) continue;
+    tab.children.add(u);
+    tab.children.add(stripQuery(u));
+    registerManifestDir(tab, u);
+  }
+  // Remove media entries already added for those child playlists.
+  let changed = false;
+  for (const [hash, m] of tab.media) {
+    if ((m.type === 'hls' || m.type === 'dash') && !m.is_master && isChildOfMaster(tab, m.url)) {
+      tab.media.delete(hash);
+      changed = true;
+    }
+  }
+  if (changed) broadcast();
+}
+
+async function addHlsMedia(tab, url, base) {
+  if (isChildOfMaster(tab, url)) return;
+  const hash = hashString(`${tab.id}|hls|${stripQuery(url)}`);
+  if (tab.media.has(hash) || tab.pendingManifests?.has(hash)) return;
+  tab.pendingManifests ??= new Set();
+  tab.pendingManifests.add(hash);
+  try {
+    let text, finalUrl;
+    try {
+      ({ text, finalUrl } = await fetchManifest(url, base));
+    } catch (e) {
+      // Can't read it from here (403, tokens...). Still list it: yt-dlp may manage with cookies/headers.
+      await new Promise((r) => setTimeout(r, 1500));
+      if (isChildOfMaster(tab, url)) return;
+      addMedia(tab, newMedia(hash, { ...base, type: 'hls', url, variants: [{ label: 'hls', format: null, demuxer: 'hls' }], manifest_error: String(e.message || e) }));
+      return;
+    }
+    if (!text.trim().startsWith('#EXTM3U')) return;
+    if (isHlsMaster(text)) {
+      const master = parseHlsMaster(text, finalUrl);
+      markChildren(tab, [...master.variants.map((v) => v.url), ...master.audio.map((a) => a.url), ...master.subtitles.map((s) => s.url)]);
+      let info = { duration: 0, live: false, drm: master.drm };
+      const probeVariant = master.variants[0];
+      if (probeVariant) {
+        try {
+          const child = await fetchManifest(probeVariant.url, base);
+          info = parseHlsMedia(child.text);
+          info.drm = info.drm || master.drm;
+        } catch {}
+      }
+      const variants = hlsVariants(master, info.live ? 0 : info.duration);
+      if (!variants.length) return;
+      const subtitles = [...new Set(master.subtitles.map((s) => s.language).filter(Boolean))];
+      addMedia(tab, newMedia(hash, {
+        ...base,
+        type: 'hls',
+        url,
+        is_master: true,
+        duration: info.live ? null : info.duration,
+        live: info.live,
+        has_drm: info.drm,
+        subtitles,
+        audio_tracks: [...new Set(master.audio.map((a) => a.language || a.name).filter(Boolean))],
+        variants,
+      }));
+    } else {
+      const info = parseHlsMedia(text);
+      if (!info.segments) return;
+      if (!info.live && info.duration < 2) return;
+      // Give a master playlist that is still being fetched a moment to claim this one.
+      await new Promise((r) => setTimeout(r, 1500));
+      if (isChildOfMaster(tab, url) || isChildOfMaster(tab, finalUrl)) return;
+      // A master playlist referencing this one may arrive later; markChildren will clean up.
+      addMedia(tab, newMedia(hash, {
+        ...base,
+        type: 'hls',
+        url,
+        duration: info.live ? null : info.duration,
+        live: info.live,
+        has_drm: info.drm,
+        variants: [{ label: 'hls', height: null, size: null, format: null, demuxer: 'hls' }],
+      }));
+    }
+  } finally {
+    tab.pendingManifests?.delete(hash);
+  }
+}
+
+async function addDashMedia(tab, url, base) {
+  const hash = hashString(`${tab.id}|dash|${stripQuery(url)}`);
+  if (tab.media.has(hash) || tab.pendingManifests?.has(hash)) return;
+  tab.pendingManifests ??= new Set();
+  tab.pendingManifests.add(hash);
+  try {
+    let text;
+    try {
+      ({ text } = await fetchManifest(url, base));
+    } catch (e) {
+      addMedia(tab, newMedia(hash, { ...base, type: 'dash', url, variants: [{ label: 'mpd', format: null, demuxer: 'dash' }], manifest_error: String(e.message || e) }));
+      return;
+    }
+    if (!/<MPD\b/i.test(text)) return;
+    const dash = parseDash(text);
+    const variants = dashVariants(dash);
+    if (!variants.length) return;
+    addMedia(tab, newMedia(hash, {
+      ...base,
+      type: 'dash',
+      url,
+      is_master: true,
+      duration: dash.live ? null : dash.duration,
+      live: dash.live,
+      has_drm: dash.drm,
+      subtitles: [...new Set(dash.subtitles.map((s) => s.language).filter(Boolean))],
+      audio_tracks: [...new Set(dash.audio.map((a) => a.language).filter(Boolean))],
+      variants,
+    }));
+  } finally {
+    tab.pendingManifests?.delete(hash);
+  }
+}
+
+function newMedia(hash, fields) {
+  const variants = fields.variants || [];
+  return {
+    hash,
+    type: 'http',
+    url: '',
+    title: null,
+    thumbnail_url: null,
+    duration: null,
+    size: null,
+    live: false,
+    has_drm: false,
+    subtitles: [],
+    audio_tracks: [],
+    extension: null,
+    filename: null,
+    user_renamed: false,
+    subdir: '',
+    discovered_at: Date.now(),
+    ...fields,
+    variants,
+    selected: pickVariant(variants, state.settings.preferred_quality),
+  };
+}
+
+function addMedia(tab, media) {
+  tab.media.set(media.hash, media);
+  applyNaming(tab, media);
+  broadcast();
+  scheduleEnrich(tab.id);
+  queuePreview(media);
+}
+
+// ---- yt-dlp probe of supported sites ---------------------------------------------
+
+const probeTimers = new Map();
+
+// refresh: the user asked for a new analysis, so the helper must not reuse its saved one.
+export function scheduleProbe(tabId, url, { force = false, refresh = false } = {}) {
+  clearTimeout(probeTimers.get(tabId));
+  probeTimers.set(
+    tabId,
+    setTimeout(() => {
+      probeTimers.delete(tabId);
+      probePage(tabId, url, { force, refresh }).catch((e) => console.warn('probe', e));
+    }, force ? 0 : 300), // short pause: sites like YouTube change the URL several times while navigating
+  );
+}
+
+export async function probePage(tabId, url, { force = false, refresh = false } = {}) {
+  const tab = getTab(tabId);
+  if (!force && tab.probe && tab.probe.url === url && tab.probe.status !== 'error') return;
+  tab.probe = { url, status: 'running', error: null };
+  broadcast();
+  try {
+    const cookies = await cookiesFor([url], tab.incognito, tabId);
+    const result = await native.request('probe', { url, cookies, refresh, headers: { 'User-Agent': navigator.userAgent, Referer: url } }, 120_000);
+    // The user may have navigated away while we were waiting.
+    if (tab.url && stripHash(tab.url) !== stripHash(url)) return;
+    tab.probe = { url, status: 'done', error: null };
+    const variants = probeVariants(result);
+    const hash = hashString(`${tabId}|ytdlp|${result.webpage_url || url}`);
+    // Replace previous probe results, but keep what the user chose for this same video.
+    const prev = tab.media.get(hash);
+    for (const [h, m] of tab.media) if (m.type === 'ytdlp') tab.media.delete(h);
+    const audioOnly = variants.length === 1 && variants[0].audio_only;
+    const media = newMedia(hash, {
+      tab_id: tabId,
+      type: 'ytdlp',
+      url: result.webpage_url || url,
+      page_url: url,
+      title: result.title || null,
+      thumbnail_url: result.thumbnail || null,
+      duration: result.is_live ? null : result.duration || null,
+      live: !!result.is_live,
+      has_drm: !!result.has_drm,
+      subtitles: result.subtitles || [],
+      extractor: result.extractor || '',
+      uploader: result.uploader || '',
+      audio_source: audioOnly,
+      headers: { 'User-Agent': navigator.userAgent, Referer: url },
+      incognito: tab.incognito,
+      variants,
+    });
+    if (prev) {
+      const label = prev.variants[prev.selected]?.label;
+      const same = variants.findIndex((v) => v.label === label);
+      if (same >= 0) media.selected = same;
+      if (prev.user_renamed) Object.assign(media, { filename: prev.filename, user_renamed: true });
+      media.dismissed = !!prev.dismissed;
+      media.discovered_at = prev.discovered_at;
+    }
+    media.size = variants[media.selected]?.size || null;
+    addMedia(tab, media);
+  } catch (e) {
+    tab.probe = { url, status: 'error', error: String(e.message || e) };
+    broadcast();
+  }
+}
+
+function stripHash(u) {
+  const i = (u || '').indexOf('#');
+  return i < 0 ? u : u.slice(0, i);
+}
+
+export async function cookiesFor(urls, incognito, tabId) {
+  let storeId;
+  if (incognito) {
+    try {
+      const stores = await chrome.cookies.getAllCookieStores();
+      storeId = stores.find((s) => s.tabIds.includes(tabId))?.id;
+    } catch {}
+  }
+  const seen = new Set();
+  const out = [];
+  for (const url of urls) {
+    if (!url || !/^https?:/.test(url)) continue;
+    let list = [];
+    try {
+      list = await chrome.cookies.getAll(storeId ? { url, storeId } : { url });
+    } catch {}
+    for (const c of list) {
+      const key = `${c.domain}|${c.path}|${c.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ domain: c.domain, name: c.name, value: c.value, path: c.path, secure: c.secure, httpOnly: c.httpOnly, hostOnly: c.hostOnly, expirationDate: c.expirationDate ? Math.floor(c.expirationDate) : 0 });
+    }
+  }
+  return out;
+}
+
+// ---- Page info & smartnaming -------------------------------------------------------
+
+let smartnaming = null;
+
+export async function loadSmartnaming() {
+  const { smartnaming_source } = await chrome.storage.local.get('smartnaming_source');
+  const res = parseSmartnaming(smartnaming_source || DEFAULT_SMARTNAMING_SOURCE);
+  smartnaming = res.ok ? res.value : parseSmartnaming(DEFAULT_SMARTNAMING_SOURCE).value;
+  for (const tab of state.tabs.values()) {
+    for (const m of tab.media.values()) applyNaming(tab, m);
+  }
+  broadcast();
+}
+
+function applyNaming(tab, media) {
+  if (!smartnaming) return;
+  const rule = findRule(smartnaming, media.page_url || tab.url || '');
+  const page = tab.page || {};
+  const docTitle = page.title || tab.title || '';
+  const res = applySmartnaming(rule, {
+    title: rule.force_doc_title ? docTitle : media.title || docTitle,
+    doc_title: docTitle,
+    hostname: hostnameOf(media.page_url || tab.url),
+    selector_text: rule.selector ? page.selectors?.[rule.selector] ?? null : null,
+  });
+  if (!media.user_renamed) media.filename = res.basename || sanitizeFilename(fallbackName(media));
+  media.subdir = res.subdir ? sanitizeSubdir(res.subdir) : '';
+  media.smartnaming_selector = rule.selector || null;
+}
+
+function fallbackName(media) {
+  try {
+    const u = new URL(media.url);
+    const last = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || 'video');
+    return last.replace(/\.[a-z0-9]{2,4}$/i, '');
+  } catch {
+    return 'video';
+  }
+}
+
+const enrichTimers = new Map();
+
+function scheduleEnrich(tabId) {
+  clearTimeout(enrichTimers.get(tabId));
+  enrichTimers.set(tabId, setTimeout(() => enrichTab(tabId).catch(() => {}), 400));
+}
+
+// Runs inside the page.
+function collectPageInfo(selectors) {
+  const meta = (sel) => document.querySelector(sel)?.getAttribute('content') || null;
+  const abs = (u) => {
+    try {
+      return u ? new URL(u, location.href).href : null;
+    } catch {
+      return null;
+    }
+  };
+  const sel = {};
+  for (const s of selectors || []) {
+    try {
+      sel[s] = document.querySelector(s)?.textContent?.trim().replace(/\s+/g, ' ').slice(0, 300) || null;
+    } catch {
+      sel[s] = null;
+    }
+  }
+  return {
+    title: document.title,
+    og_title: meta('meta[property="og:title"]'),
+    og_image: abs(meta('meta[property="og:image"]') || meta('meta[name="twitter:image"]') || meta('meta[property="og:image:url"]')),
+    posters: [...document.querySelectorAll('video[poster]')].map((v) => abs(v.getAttribute('poster'))).filter(Boolean).slice(0, 5),
+    icon: abs(document.querySelector('link[rel~="icon"]')?.getAttribute('href')),
+    selectors: sel,
+    videos: document.querySelectorAll('video').length,
+  };
+}
+
+async function enrichTab(tabId) {
+  const tab = state.tabs.get(tabId);
+  if (!tab || !tab.media.size) return;
+  try {
+    const t = await chrome.tabs.get(tabId);
+    tab.url = t.url || tab.url;
+    tab.title = t.title || tab.title;
+    tab.favicon_url = t.favIconUrl || tab.favicon_url;
+  } catch {
+    return;
+  }
+  const selectors = [];
+  if (smartnaming) {
+    const rule = findRule(smartnaming, tab.url);
+    if (rule.selector) selectors.push(rule.selector);
+  }
+  try {
+    const [res] = await chrome.scripting.executeScript({ target: { tabId }, func: collectPageInfo, args: [selectors] });
+    if (res?.result) tab.page = res.result;
+  } catch {
+    // Restricted page (chrome://, web store, PDF viewer...)
+  }
+  const page = tab.page || {};
+  const sniffed = [...tab.media.values()].filter((m) => m.type !== 'ytdlp');
+  for (const m of tab.media.values()) {
+    if (m.type !== 'ytdlp' && !m.thumbnail_url) {
+      m.thumbnail_url = (sniffed.length === 1 && page.posters?.[0]) || page.og_image || page.posters?.[0] || null;
+    }
+    m.favicon_url = tab.favicon_url || page.icon || null;
+    m.page_title = page.title || tab.title;
+    applyNaming(tab, m);
+  }
+  broadcast();
+}
+
+// ---- Previews (made locally by the helper with ffmpeg) -----------------------------
+
+const previewQueue = [];
+let previewsRunning = 0;
+const previewFailures = new Set();
+
+export function queuePreview(media) {
+  const mode = state.settings.preview_mode;
+  if (mode === 'none' || media.has_drm || media.type === 'ytdlp' || media.audio_source) return;
+  if (state.previews.has(media.hash) || previewFailures.has(media.hash)) return;
+  if (native.status === 'missing') return;
+  if (previewQueue.some((m) => m.hash === media.hash)) return;
+  previewQueue.push(media);
+  pumpPreviews();
+}
+
+async function pumpPreviews() {
+  while (previewsRunning < 2 && previewQueue.length) {
+    const media = previewQueue.shift();
+    previewsRunning++;
+    makePreview(media).finally(() => {
+      previewsRunning--;
+      pumpPreviews();
+    });
+  }
+}
+
+async function makePreview(media) {
+  const kind = state.settings.preview_mode === 'video' ? 'video' : 'image';
+  // Use the smallest variant for speed.
+  let url = media.url;
+  if (media.type === 'hls' && media.is_master) {
+    const small = [...media.variants].filter((v) => v.url && !v.separate_audio).sort((a, b) => (a.height || 1e9) - (b.height || 1e9))[0];
+    if (small?.url) url = small.url;
+  }
+  try {
+    const cookies = await cookiesFor([url], media.incognito, media.tab_id);
+    const res = await native.request('preview', { url, kind, headers: media.headers, cookies, duration: media.duration || null }, 60_000);
+    if (!res?.data) throw new Error('empty preview');
+    const dataUrl = `data:${res.mime};base64,${res.data}`;
+    const prev = state.previews.get(media.hash) || {};
+    state.previews.set(media.hash, kind === 'video' ? { ...prev, video: dataUrl } : { ...prev, image: dataUrl });
+    sendPreview(media.hash);
+  } catch (e) {
+    previewFailures.add(media.hash);
+  }
+}
+
+// ---- Tab lifecycle & badge -------------------------------------------------------
+
+export function clearTab(tabId, { keepProbe = false } = {}) {
+  const tab = state.tabs.get(tabId);
+  if (!tab) return;
+  for (const h of tab.media.keys()) state.previews.delete(h);
+  tab.media.clear();
+  tab.children.clear();
+  tab.manifestDirs = [];
+  tab.page = null;
+  if (!keepProbe) tab.probe = null;
+  broadcast();
+}
+
+export function onTabUrlChanged(tabId, url, { spa = false } = {}) {
+  const tab = getTab(tabId);
+  const prev = tab.url;
+  tab.url = url;
+  if (spa) {
+    // Single-page navigation: drop site-probe results and media of the old page URL.
+    if (stripHash(prev) !== stripHash(url)) {
+      for (const [h, m] of tab.media) if (m.type === 'ytdlp') tab.media.delete(h);
+      tab.probe = null;
+      broadcast();
+    }
+  } else {
+    // Keep a media file the tab itself navigated to (e.g. opening an .mp4 directly):
+    // its response arrives just before the navigation commits.
+    const keep = [...tab.media.values()].filter((m) => m.url === url && Date.now() - m.discovered_at < 10_000);
+    clearTab(tabId);
+    for (const m of keep) tab.media.set(m.hash, m);
+    if (keep.length) broadcast();
+  }
+  if (state.settings.auto_probe_sites && isProbeSite(url)) scheduleProbe(tabId, url);
+}
+
+export function initDetector() {
+  const filter = { urls: ['<all_urls>'], types: ['main_frame', 'sub_frame', 'media', 'xmlhttprequest', 'object', 'other'] };
+  chrome.webRequest.onSendHeaders.addListener(rememberRequestHeaders, filter, ['requestHeaders', 'extraHeaders']);
+  chrome.webRequest.onHeadersReceived.addListener((d) => {
+    onResponse(d).catch((e) => console.warn('detect', e));
+  }, filter, ['responseHeaders']);
+  const cleanup = (d) => setTimeout(() => requestHeaders.delete(d.requestId), 1000);
+  chrome.webRequest.onCompleted.addListener(cleanup, filter);
+  chrome.webRequest.onErrorOccurred.addListener(cleanup, filter);
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.smartnaming_source) loadSmartnaming();
+  });
+}

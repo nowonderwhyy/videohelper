@@ -1,0 +1,298 @@
+// VideoHelper background service worker: wires detection, downloads, menus and panels.
+// All listeners are registered synchronously at startup (MV3 requirement).
+
+import { state, restoreState, setReady, readyPromise, addPanelPort, sendState, sendAllPreviews, broadcast, onStateChange, findMedia, getTab, removeNotification } from './bg/state.js';
+import { native } from './bg/native.js';
+import { initDetector, loadSmartnaming, onTabUrlChanged, clearTab, scheduleProbe, queuePreview, isProbeSite } from './bg/detector.js';
+import { initDownloads, startMediaAction, stopJob, retryCompleted, completedAction, clearCompleted, reencodeCompleted, redownloadHistory, pump } from './bg/downloads.js';
+import { initMenus, updateBadges, applyDockMode, onCommand, maybeRebuildMenus, scheduleMenuRebuild, forgetBadge } from './bg/menus.js';
+import { onSettingsChanged, setSettings, resetSettings, DEFAULT_SETTINGS } from './lib/settings.js';
+import { hostnameOf, baseDomain } from './lib/util.js';
+import { sanitizeFilename } from './lib/smartnaming.js';
+
+setReady(
+  restoreState()
+    .then(loadSmartnaming)
+    .then(() => {
+      applyDockMode();
+      updateBadges();
+      scheduleMenuRebuild();
+      pump();
+    })
+    .catch((e) => console.error('startup', e)),
+);
+
+initDetector();
+initDownloads();
+initMenus();
+
+// Handy when debugging from the service worker DevTools console.
+globalThis.__vh = { state, native };
+
+onStateChange(() => {
+  updateBadges();
+  maybeRebuildMenus();
+});
+
+native.onStatus(() => broadcast());
+
+onSettingsChanged((settings) => {
+  const prev = state.settings;
+  state.settings = settings;
+  if (prev.dockmode !== settings.dockmode) applyDockMode();
+  if (prev.use_context_menu !== settings.use_context_menu) scheduleMenuRebuild();
+  if (prev.max_concurrent_downloads !== settings.max_concurrent_downloads) pump();
+  if (prev.preview_mode !== settings.preview_mode) {
+    state.previews.clear();
+    for (const tab of state.tabs.values()) for (const m of tab.media.values()) queuePreview(m);
+  }
+  broadcast();
+});
+
+chrome.runtime.onInstalled.addListener(async ({ reason }) => {
+  const { settings } = await chrome.storage.local.get('settings');
+  if (!settings) await chrome.storage.local.set({ settings: { ...DEFAULT_SETTINGS } });
+  applyDockMode();
+  scheduleMenuRebuild();
+  if (reason === 'install') chrome.tabs.create({ url: chrome.runtime.getURL('ui/help.html') });
+});
+
+chrome.commands.onCommand.addListener((cmd) => readyPromise.then(() => onCommand(cmd)));
+
+// ---- Tab lifecycle ---------------------------------------------------------------
+
+chrome.webNavigation.onCommitted.addListener((d) => {
+  if (d.frameId !== 0) return;
+  readyPromise.then(() => onTabUrlChanged(d.tabId, d.url, { spa: false }));
+});
+
+chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
+  if (d.frameId !== 0) return;
+  readyPromise.then(() => onTabUrlChanged(d.tabId, d.url, { spa: true }));
+});
+
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  const t = state.tabs.get(tabId);
+  if (!t) return;
+  let changed = false;
+  if (info.title && info.title !== t.title) {
+    t.title = info.title;
+    changed = true;
+  }
+  if (info.favIconUrl && info.favIconUrl !== t.favicon_url) {
+    t.favicon_url = info.favIconUrl;
+    for (const m of t.media.values()) m.favicon_url = info.favIconUrl;
+    changed = true;
+  }
+  if (typeof info.incognito === 'boolean') t.incognito = tab.incognito;
+  if (changed) broadcast();
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  readyPromise.then(() => {
+    clearTab(tabId);
+    state.tabs.delete(tabId);
+    forgetBadge(tabId);
+    broadcast();
+  });
+});
+
+// ---- Panels (popup / sidebar) ----------------------------------------------------
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'panel') return;
+  const entry = { port, tabId: null, windowId: null };
+  addPanelPort(entry);
+  port.onMessage.addListener((msg) => {
+    readyPromise
+      .then(() => handlePanelMessage(entry, msg))
+      .then((result) => {
+        if (msg.req_id != null) port.postMessage({ type: 'reply', req_id: msg.req_id, ok: true, result: result ?? null });
+      })
+      .catch((e) => {
+        if (msg.req_id != null) port.postMessage({ type: 'reply', req_id: msg.req_id, ok: false, error: String(e?.message || e) });
+        else console.warn('panel command failed', msg.cmd, e);
+      });
+  });
+});
+
+async function setPanelTab(entry, tabId) {
+  entry.tabId = tabId;
+  let tab = null;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {}
+  if (tab) {
+    const t = getTab(tabId);
+    t.url = t.url || tab.url || '';
+    t.title = tab.title || t.title;
+    t.favicon_url = tab.favIconUrl || t.favicon_url;
+    t.incognito = !!tab.incognito;
+    if (state.settings.auto_probe_sites && isProbeSite(tab.url) && !t.probe) scheduleProbe(tabId, tab.url, { force: true });
+  }
+  sendState(entry);
+  sendAllPreviews(entry);
+}
+
+async function handlePanelMessage(entry, msg) {
+  const tabMedia = (hash) => findMedia(entry.tabId, hash) || findMedia(null, hash);
+  switch (msg.cmd) {
+    case 'init':
+      entry.windowId = msg.window_id ?? null;
+      await setPanelTab(entry, msg.tab_id);
+      // Find out whether the helper is installed (starts it; it stops again when idle).
+      native.check().then(() => broadcast());
+      return;
+    case 'set_tab':
+      await setPanelTab(entry, msg.tab_id);
+      return;
+    case 'action': {
+      const media = tabMedia(msg.media_hash);
+      if (!media) throw new Error('This media is no longer available.');
+      return startMediaAction(media, { action: msg.action, variantIndex: msg.variant, filename: msg.filename });
+    }
+    case 'select_variant': {
+      const media = tabMedia(msg.media_hash);
+      if (media && media.variants[msg.variant]) {
+        media.selected = msg.variant;
+        if (media.type === 'ytdlp') media.size = media.variants[msg.variant].size || null;
+        broadcast();
+      }
+      return;
+    }
+    case 'rename': {
+      const media = tabMedia(msg.media_hash);
+      if (media) {
+        const name = sanitizeFilename(msg.filename || '');
+        media.filename = name;
+        media.user_renamed = true;
+        broadcast();
+        return { filename: name };
+      }
+      return;
+    }
+    case 'dismiss_media': {
+      const media = tabMedia(msg.media_hash);
+      if (media) {
+        media.dismissed = true;
+        broadcast();
+      }
+      return;
+    }
+    case 'set_default_action': {
+      const per = { ...(state.settings.default_action_per_hostname || {}) };
+      const host = msg.page_url ? baseDomain(hostnameOf(msg.page_url)) : '';
+      if (msg.action === 'download_audio' && host) {
+        per[host] = 'download_audio';
+        await setSettings({ default_action_per_hostname: per });
+      } else {
+        if (host) delete per[host];
+        await setSettings({ default_action: msg.action, default_action_per_hostname: per });
+      }
+      return;
+    }
+    case 'stop':
+      return stopJob(msg.job_id);
+    case 'retry':
+      return retryCompleted(msg.completed_id);
+    case 'completed':
+      return completedAction(msg.completed_id, msg.what);
+    case 'reencode':
+      return reencodeCompleted(msg.completed_id);
+    case 'clear_completed':
+      return clearCompleted();
+    case 'dismiss_notification':
+      return removeNotification(msg.id);
+    case 'dismiss_all_notifications':
+      state.notifications = [];
+      broadcast();
+      return;
+    case 'scan_page': {
+      const tab = await chrome.tabs.get(entry.tabId);
+      scheduleProbe(entry.tabId, tab.url, { force: true, refresh: true });
+      return;
+    }
+    case 'force_reload':
+      clearTab(entry.tabId);
+      await chrome.tabs.reload(entry.tabId, { bypassCache: true });
+      return;
+    case 'open_tab':
+      return openOrFocusTab(msg.url);
+    case 'show_dir': {
+      const dir = state.settings.download_dir || (await native.ensure()).default_download_dir;
+      return native.request('reveal', { path: dir });
+    }
+    case 'helper_check':
+      native.lastMissingAt = 0;
+      await native.check();
+      broadcast();
+      return native.snapshot();
+    case 'update_ytdlp': {
+      native.hold('update');
+      try {
+        const res = await native.request('update_ytdlp', {}, 5 * 60_000);
+        native.info = null;
+        await native.check();
+        broadcast();
+        return res;
+      } finally {
+        native.release('update');
+      }
+    }
+    case 'choose_folder': {
+      const res = await native.request('choose_folder', { initial: state.settings.download_dir || native.info?.default_download_dir || '', title: 'Choose the download folder' }, 10 * 60_000);
+      if (res?.path) await setSettings({ download_dir: res.path });
+      return res;
+    }
+    case 'reset_settings':
+      await resetSettings();
+      return;
+    case 'restart':
+      chrome.runtime.reload();
+      return;
+    default:
+      throw new Error(`Unknown command ${msg.cmd}`);
+  }
+}
+
+async function openOrFocusTab(url) {
+  if (!url) return;
+  const tabs = await chrome.tabs.query({});
+  const found = tabs.find((t) => t.url === url);
+  if (found) {
+    await chrome.tabs.update(found.id, { active: true });
+    await chrome.windows.update(found.windowId, { focused: true });
+  } else {
+    await chrome.tabs.create({ url });
+  }
+}
+
+// ---- One-shot messages from extension pages (history, details, settings) -----------
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg !== 'object' || sender.id !== chrome.runtime.id) return;
+  if (msg.type === 'offscreen_copy') return; // handled by the offscreen document
+  const run = async () => {
+    await readyPromise;
+    switch (msg.type) {
+      case 'native':
+        return native.request(msg.cmd, msg.args || {}, msg.cmd === 'choose_folder' || msg.cmd === 'choose_save_path' ? 600_000 : 60_000);
+      case 'get_media': {
+        const m = findMedia(msg.tab_id != null ? Number(msg.tab_id) : null, msg.media_hash);
+        return m ? { ...m, cookie_header: m.cookie_header ? '(hidden)' : null } : null;
+      }
+      case 'redownload':
+        return redownloadHistory(msg.entry);
+      case 'open_tab':
+        return openOrFocusTab(msg.url);
+      case 'helper_status':
+        return native.snapshot();
+      default:
+        throw new Error(`Unknown message ${msg.type}`);
+    }
+  };
+  run()
+    .then((result) => sendResponse({ ok: true, result: result ?? null }))
+    .catch((e) => sendResponse({ ok: false, error: String(e?.message || e) }));
+  return true;
+});
