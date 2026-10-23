@@ -99,8 +99,14 @@ async function buildRequest(media, { action, variantIndex, filename, savePath })
     cookie_header: media.cookie_header || null,
     subtitles: s.subtitle_languages?.length ? s.subtitle_languages : [],
     rate_limit: isYouTube && s.youtube_throttle ? '4M' : null,
-    concurrent_fragments: 4,
+    ...speedOptions(s),
   };
+}
+
+// Settings → Download speed: connections per file (aria2c) and stream pieces fetched at once.
+function speedOptions(s = state.settings) {
+  const n = Math.max(1, Math.min(16, Number(s.connections_per_download) || 1));
+  return { connections: n, concurrent_fragments: n, use_aria2c: s.use_aria2c !== false };
 }
 
 function jobFromMedia(media, request, action, variant) {
@@ -391,7 +397,7 @@ export async function retryCompleted(id) {
   if (media && !media.has_drm) {
     request = await buildRequest(media, { action: c.action === 'download_as' ? 'download' : c.action, variantIndex: media.selected, filename: c.filename });
   } else {
-    request = { ...(c.request || {}), job_id: randomId('j_') };
+    request = { ...(c.request || {}), ...speedOptions(), job_id: randomId('j_') };
     request.cookies = await cookiesFor([request.url, c.page_url], c.incognito, c.tab_id);
   }
   if (!request.url) throw new Error('Nothing to retry.');
@@ -440,8 +446,8 @@ export async function redownloadHistory(entry) {
     ext: (entry.filename || '').split('.').pop() || 'mp4',
     headers: base.headers || { 'User-Agent': navigator.userAgent, Referer: entry.origin_url || undefined },
     subtitles: [],
-    concurrent_fragments: 4,
     ...base,
+    ...speedOptions(),
     url,
     job_id: randomId('j_'),
     save_path: null,

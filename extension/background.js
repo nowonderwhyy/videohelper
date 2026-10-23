@@ -224,9 +224,14 @@ async function handlePanelMessage(entry, msg) {
     }
     case 'helper_check':
       native.lastMissingAt = 0;
+      // Ask again even when connected, so newly installed tools (e.g. aria2c) show up.
+      native.info = null;
+      native.helloPromise = null;
       await native.check();
       broadcast();
       return native.snapshot();
+    case 'clear_log':
+      return native.request('clear_log', {}, 30_000);
     case 'update_ytdlp': {
       native.hold('update');
       try {

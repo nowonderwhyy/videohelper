@@ -24,6 +24,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
   // Audio-only output: 'mp3' | 'm4a'
   audio_format: 'mp3',
   max_concurrent_downloads: 4,
+  // Faster downloads: connections per file (aria2c, when installed) / stream pieces at once.
+  connections_per_download: 8,
+  use_aria2c: true,
 
   youtube_throttle: false,
   prefer_original_audio: true,

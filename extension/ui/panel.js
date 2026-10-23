@@ -13,8 +13,6 @@ function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null || v === false) continue;
-    // Icon-only buttons: screen readers read the tooltip.
-    if (k === 'tooltip' && !(attrs['aria-label'])) el.setAttribute('aria-label', v);
     if (k === 'class') el.className = v;
     else if (k === 'text') el.textContent = v;
     else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
@@ -25,6 +23,8 @@ function h(tag, attrs, ...children) {
     if (c == null || c === false) continue;
     el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   }
+  // Icon-only buttons: screen readers read the tooltip. (Buttons with text keep their text as the name.)
+  if (attrs?.tooltip && !attrs['aria-label'] && !el.textContent.trim()) el.setAttribute('aria-label', attrs.tooltip);
   return el;
 }
 
@@ -940,6 +940,15 @@ function buildSettings() {
   const helperBtns = h('div', { class: 'row' },
     h('button', { onclick: async (e) => { e.target.disabled = true; try { const s = await call('helper_check'); toast(s?.status === 'connected' ? 'Helper connected' : 'Helper not found'); } catch (err) { toast(err.message); } e.target.disabled = false; } }, 'Check again'),
     (R2.updateBtn = h('button', { onclick: updateYtdlp }, 'Update yt-dlp')),
+    h('button', {
+      tooltip: 'The log lists commands and errors only (no web addresses or file names)',
+      class: 'tip-up',
+      onclick: (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        call('clear_log').then(() => toast('Helper log cleared')).catch((err) => toast(err.message)).finally(() => (btn.disabled = false));
+      },
+    }, 'Clear helper log'),
     h('button', { onclick: () => openPage('ui/help.html#helper') }, 'Install instructions'),
   );
 
@@ -969,7 +978,11 @@ function buildSettings() {
       h('div', { class: 'group' },
         bindMkvCheckbox(),
         bindCheckbox('show_desktop_notifications', 'Show a desktop notification when a download finishes or fails'),
-        bindNumber('max_concurrent_downloads', 'Max concurrent downloads', 1, 16),
+        bindNumber('max_concurrent_downloads', 'Downloads at the same time', 1, 16),
+        h('h3', {}, 'Download speed'),
+        bindNumber('connections_per_download', 'Connections per download', 1, 16),
+        bindCheckbox('use_aria2c', 'Use aria2c: download each file in chunks over several connections'),
+        (R2.ariaHint = h('p', { class: 'muted', hidden: true })),
         h('h3', {}, 'Preferred video quality'),
         ...bindRadios('preferred_quality', [[null, 'Highest (slow download, high resolution)'], [1080, '1080p (good default)'], [720, '720p (fast download, low resolution)'], [480, '480p (faster download, lower resolution)']]),
         h('h3', {}, 'Audio downloads'),
@@ -1074,13 +1087,19 @@ function renderSettings() {
   R2.helperStatusText.textContent = st === 'connected' ? 'Connected' : st === 'missing' ? 'Not installed' : st === 'error' ? 'Error' : st === 'connecting' ? 'Connecting…' : 'Idle';
   const info = helper.info || {};
   const rows = st === 'connected' || helper.info
-    ? [['Helper', info.host_version], ['yt-dlp', info.ytdlp_version], ['ffmpeg', info.ffmpeg_version], ['Python', info.python], ['JS runtime', info.js_runtime], ['Default folder', info.default_download_dir]]
+    ? [['Helper', info.host_version], ['yt-dlp', info.ytdlp_version], ['ffmpeg', info.ffmpeg_version], ['aria2c', info.aria2c_version], ['Python', info.python], ['JS runtime', info.js_runtime], ['Default folder', info.default_download_dir]]
     : [];
   R2.helperTable.replaceChildren(...rows.filter(([, v]) => v).map(([k, v]) => h('tr', {}, h('td', {}, k), h('td', {}, String(v)))));
   R2.helperHint.textContent = st === 'missing'
     ? 'Run helper\\install.bat (in the VideoHelper folder next to the extension folder), then click "Check again".'
     : st === 'error' ? helper.message || '' : '';
   show(R2.helperHint, !!R2.helperHint.textContent);
+  R2.ariaHint.textContent = !helper.info
+    ? ''
+    : info.aria2c_version
+      ? `aria2c ${info.aria2c_version} is installed. Streams (HLS/DASH) also download this many pieces at once.`
+      : 'aria2c isn’t installed, so single files use one connection. To install it, run “winget install aria2.aria2”, then click Check again. Streams (HLS/DASH) still download several pieces at once.';
+  show(R2.ariaHint, !!R2.ariaHint.textContent);
   R2.dirPath.textContent = settings.download_dir || info.default_download_dir || 'Your Downloads folder';
   show(R2.resetDir, !!settings.download_dir);
   for (const fn of updaters) fn();

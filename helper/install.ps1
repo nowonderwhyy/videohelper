@@ -116,6 +116,20 @@ if ($deno -or $node -or $bun) {
     Write-Warn 'No JavaScript runtime (deno/node/bun) found. YouTube downloads may fail. Install Node.js or Deno.'
 }
 
+# ---- aria2c (optional: faster downloads over several connections) -------------
+
+$aria2c = Find-Tool 'aria2c' @(
+    "$env:LOCALAPPDATA\Microsoft\WinGet\Links\aria2c.exe",
+    (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\aria2.aria2_*\*\aria2c.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName),
+    "$env:USERPROFILE\scoop\shims\aria2c.exe",
+    "$env:ProgramData\chocolatey\bin\aria2c.exe",
+    "$env:USERPROFILE\bin\aria2c.exe")
+if ($aria2c) {
+    Write-Ok "aria2c (faster downloads): $aria2c"
+} else {
+    Write-Step 'aria2c not found (optional). For faster downloads run:  winget install aria2.aria2'
+}
+
 # ---- Write config, launcher and manifest -------------------------------------
 
 $config = [ordered]@{
@@ -124,6 +138,7 @@ $config = [ordered]@{
     node       = $node
     deno       = $deno
     bun        = $bun
+    aria2c     = $aria2c
 }
 Write-Utf8NoBom (Join-Path $here 'config.json') ($config | ConvertTo-Json)
 

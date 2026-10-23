@@ -47,14 +47,52 @@ MAX_MESSAGE = 1024 * 1024  # host -> browser limit
 # Logging (never to stdout)
 # --------------------------------------------------------------------------
 
+# The log records which commands ran and what went wrong, never what was downloaded:
+# log lines don't include URLs, titles or file paths, and ScrubFormatter removes any that
+# slip in through error messages or tracebacks.
 LOG_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "VideoHelper"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+_URL_RX = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>]+")
+# Windows paths: quoted ones (exception messages, tracebacks), then bare ones, which may contain
+# spaces, so they run to ": ", a quote or the end of the line.
+_QPATH_RX = re.compile(r"""(['"])((?:\b[A-Za-z]:|\\\\)[\\/][^'"\n]*)\1""")
+_PATH_RX = re.compile(r"""(?:\b[A-Za-z]:|\\\\)[\\/][^'"\n]*?(?=:\s|['"]|\s*$)""", re.M)
+# yt-dlp errors name the video: "ERROR: [youtube] dQw4w9WgXcQ: Video unavailable"
+_YTDLP_ID_RX = re.compile(r"((?:ERROR|WARNING):\s*\[[\w:.-]+\]\s+)[^\s:]+:")
+
+
+def _scrub_path(p: str) -> str:
+    name = re.split(r"[\\/]+", p.rstrip("\\/"))[-1]
+    # Keep the file name of Python sources so tracebacks stay readable.
+    return "<path>\\" + name if name.lower().endswith((".py", ".pyc")) else "<path>"
+
+
+def scrub(text: str) -> str:
+    text = _URL_RX.sub("<url>", text)
+    text = _QPATH_RX.sub(lambda m: m.group(1) + _scrub_path(m.group(2)) + m.group(1), text)
+    text = _PATH_RX.sub(lambda m: _scrub_path(m.group(0)), text)
+    return _YTDLP_ID_RX.sub(r"\1<id>:", text)
+
+
+def last_error_line(output: str | None) -> str:
+    """Last non-empty line of a tool's output: the error itself, without the stream
+    metadata (titles etc.) that ffmpeg and yt-dlp print before it."""
+    lines = [ln.strip() for ln in (output or "").splitlines() if ln.strip()]
+    return lines[-1][:200] if lines else ""
+
+
+class ScrubFormatter(logging.Formatter):
+    def format(self, record):
+        return scrub(super().format(record))
+
+
 log = logging.getLogger("videohelper")
 log.setLevel(logging.INFO)
 _handler = logging.handlers.RotatingFileHandler(
     LOG_DIR / "host.log", maxBytes=512 * 1024, backupCount=2, encoding="utf-8"
 )
-_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(threadName)s: %(message)s"))
+_handler.setFormatter(ScrubFormatter("%(asctime)s %(levelname)s %(threadName)s: %(message)s"))
 log.addHandler(_handler)
 
 # --------------------------------------------------------------------------
@@ -120,10 +158,30 @@ def find_js_runtime() -> str | None:
     return None
 
 
+def find_aria2c() -> str | None:
+    """aria2c (optional) downloads a file in chunks over several connections. Looked up
+    explicitly too, because the browser may have started before it was added to PATH."""
+    local = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    found = _first_existing(
+        CONFIG.get("aria2c"),
+        shutil.which("aria2c"),
+        local / "Microsoft" / "WinGet" / "Links" / "aria2c.exe",
+        Path.home() / "scoop" / "shims" / "aria2c.exe",
+        Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "chocolatey" / "bin" / "aria2c.exe",
+        Path.home() / "bin" / "aria2c.exe",
+    )
+    if found:
+        return found
+    for p in sorted((local / "Microsoft" / "WinGet" / "Packages").glob("aria2.aria2_*/*/aria2c.exe"), reverse=True):
+        return str(p)  # winget "portable" install (newest version folder)
+    return None
+
+
 PYTHON = find_python()
 FFMPEG = find_ffmpeg()
 FFPROBE = find_ffprobe()
 JS_RUNTIME = find_js_runtime()
+ARIA2C = find_aria2c()
 
 CHILD_ENV = dict(os.environ)
 CHILD_ENV["PYTHONIOENCODING"] = "utf-8"
@@ -224,7 +282,7 @@ _children: set[subprocess.Popen] = set()
 
 def spawn(args, *, stdin=subprocess.DEVNULL, text=True) -> subprocess.Popen:
     """Start a hidden child process with piped stdout/stderr."""
-    log.info("spawn: %s", _redact(args))
+    log.info("spawn %s", _tool_name(args))
     kwargs = dict(
         stdin=stdin,
         stdout=subprocess.PIPE,
@@ -285,21 +343,15 @@ def run_capture(args, timeout=60) -> tuple[int, str, str]:
         forget(proc)
 
 
-def _redact(args):
-    out = []
-    skip_next = False
-    for a in args:
-        a = str(a)
-        if skip_next:
-            out.append("<redacted>")
-            skip_next = False
-            continue
-        if a == "--add-header" or a == "-headers":
-            out.append(a)
-            skip_next = True
-            continue
-        out.append(a)
-    return " ".join(out)
+def _tool_name(args) -> str:
+    """What a child process is (yt-dlp, ffmpeg, pip…), for the log. Never its arguments:
+    they hold URLs, file names and headers."""
+    args = [str(a) for a in args]
+    if "-m" in args[:-1]:
+        return args[args.index("-m") + 1].replace("yt_dlp", "yt-dlp")
+    if "-c" in args[:-1]:
+        return "python script"
+    return Path(args[0]).stem if args else "?"
 
 
 # --------------------------------------------------------------------------
@@ -312,7 +364,7 @@ _write_lock = threading.Lock()
 def send(msg: dict):
     data = json.dumps(msg, ensure_ascii=False).encode("utf-8")
     if len(data) > MAX_MESSAGE:
-        log.error("message too large (%d bytes), dropping: %s", len(data), str(msg)[:200])
+        log.error("message too large (%d bytes), dropping %s", len(data), msg.get("event") or f"reply {msg.get('id')}")
         if "id" in msg:
             data = json.dumps({"id": msg["id"], "ok": False, "error": "Result too large to send"}).encode("utf-8")
         else:
@@ -401,7 +453,7 @@ def run_ytdlp_query(url: str, spec: dict, workdir: Path, base_args: list[str], t
         if code == 0 and out.strip():
             return code, out, err
         if i + 1 < len(attempts) and needs_login(err.splitlines()):
-            log.info("login needed for %s, retrying with the browser's cookies", url)
+            log.info("login needed, retrying with the browser's cookies")
             continue
         return code, out, err
 
@@ -520,12 +572,26 @@ def save_page_info(urls, info: dict):
             tmp = p.with_suffix(".tmp")
             tmp.write_text(data, encoding="utf-8")
             os.replace(tmp, p)
-        cutoff = time.time() - INFO_TTL
-        for p in INFO_CACHE_DIR.glob("*.json"):
-            if p.stat().st_mtime < cutoff:
-                p.unlink(missing_ok=True)
     except Exception:
         log.exception("could not save page info")
+    prune_page_info()
+
+
+def prune_page_info(max_age: float = INFO_TTL):
+    """Delete expired saved page info (titles, stream links) so none lingers in %TEMP%.
+    Runs when the helper starts and exits and after each save. Fresh files stay: another
+    helper (other browser or profile) may still use them."""
+    cutoff = time.time() - max_age
+    try:
+        for p in INFO_CACHE_DIR.glob("*"):
+            try:
+                if p.is_file() and p.stat().st_mtime < cutoff:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        INFO_CACHE_DIR.rmdir()  # only succeeds when nothing is left
+    except OSError:
+        pass
 
 
 def saved_page_info(url: str | None) -> Path | None:
@@ -888,9 +954,9 @@ class Job:
                             shutil.rmtree(p, ignore_errors=True)
                         else:
                             p.unlink()
-                        log.info("removed partial file %s", p)
+                        log.info("job %s: removed a partial file", self.id)
                     except Exception:
-                        log.warning("could not remove %s", p)
+                        log.warning("job %s: could not remove a partial file", self.id)
         except Exception:
             log.exception("cleanup failed")
 
@@ -923,6 +989,18 @@ class YtdlpJob(Job):
 
     use_cookies = True  # see cookie_attempts()
     info_json = None  # saved page info to download from (see saved_page_info())
+    use_aria2c = False  # set in run(): spec asks for it, aria2c is installed, more than 1 connection
+
+    def connections(self) -> int:
+        """Connections per file (aria2c) / pieces at once (HLS/DASH), from the extension's setting."""
+        s = self.spec
+        try:
+            return max(1, min(16, int(s.get("connections") or s.get("concurrent_fragments") or 1)))
+        except (TypeError, ValueError):
+            return 1
+
+    def _aria2c_failed(self) -> bool:
+        return self.use_aria2c and any("aria2c exited with code" in ln for ln in self.stderr_tail[-40:])
 
     def build_args(self, fmt_override: str | None = None) -> list[str]:
         s = self.spec
@@ -966,9 +1044,14 @@ class YtdlpJob(Job):
                 # (adding --write-subs would keep them next to the video).
                 args += ["--sub-langs", ",".join(subs), "--embed-subs"]
 
-        n = s.get("concurrent_fragments")
-        if n:
-            args += ["-N", str(int(n))]
+        conns = self.connections()
+        if conns > 1:
+            args += ["-N", str(conns)]  # HLS/DASH: download this many pieces at once
+        if self.use_aria2c:
+            # Single files over http(s): aria2c fetches 1 MB chunks over several connections at once.
+            # Streams (m3u8/dash) keep yt-dlp's own downloader, which already uses -N above.
+            args += ["--downloader", f"http:{ARIA2C}",
+                     "--downloader-args", f"aria2c:-x{conns} -s{conns} -k1M --max-tries=5 --retry-wait=1"]
         if s.get("rate_limit"):
             args += ["--limit-rate", str(s["rate_limit"])]
 
@@ -1009,7 +1092,18 @@ class YtdlpJob(Job):
         attempts = cookie_attempts(s.get("url"), bool(s.get("cookies") or s.get("cookie_header")))
         self.use_cookies = attempts[0]
         self.info_json = None if s.get("live") else saved_page_info(s.get("url"))
+        # Not for YouTube: it throttles chunked downloads to a crawl (~20 KB/s), while yt-dlp's own
+        # downloader gets full speed there.
+        self.use_aria2c = bool(ARIA2C and s.get("use_aria2c") and not s.get("live") and self.connections() > 1
+                               and not YOUTUBE_RX.search(s.get("url") or ""))
         result = self._attempt(None)
+        if result == "failed" and self._aria2c_failed() and not self.cancelled.is_set():
+            # Some servers refuse several connections or ranged requests: use yt-dlp's own downloader.
+            log.info("job %s: aria2c failed, retrying with the built-in downloader", self.id)
+            self._cleanup_partial()
+            self.stderr_tail = []
+            self.use_aria2c = False
+            result = self._attempt(None)
         if result == "failed" and self.info_json and not self.cancelled.is_set():
             # Saved links may have expired: analyse the page again.
             log.info("job %s: saved page info didn't work, analysing the page again", self.id)
@@ -1027,7 +1121,7 @@ class YtdlpJob(Job):
         if result == "exists" and not self.cancelled.is_set():
             exts = self.expected_exts() | {self._existing_ext}
             self.stem = unique_stem(self.out_dir, self.base_stem, exts)
-            log.info("job %s: output existed, retrying as %s", self.id, self.stem)
+            log.info("job %s: output existed, retrying with a new name", self.id)
             result = self._attempt(None)
             if result == "exists":
                 result = "failed"
@@ -1062,10 +1156,26 @@ class YtdlpJob(Job):
         part_index = 0
         part_ids: list[str] = []
         done_bytes = 0.0
+        parts_done = 0  # finished formats (video, then audio…)
         cur_format = None
+
+        def emit(idx, dl, total_cur, speed, eta, fi=None, fc=None):
+            """Progress of part idx, scaled over all parts when video and audio download separately."""
+            n_parts = max(1, len(weights) or 1)
+            if len(weights) > 1:
+                known_total = sum(weights)
+                before = sum(weights[:idx])
+                w = weights[idx] if idx < len(weights) else 0
+                frac = (dl / total_cur) if (dl is not None and total_cur) else 0
+                percent = 100.0 * (before + w * min(frac, 1.0)) / known_total if known_total else None
+                downloaded = done_bytes + (dl or 0)
+                total = done_bytes + (total_cur or 0) + sum(weights[idx + 1:])
+            else:
+                percent, downloaded, total = None, dl, total_cur
+            self.progress("downloading", downloaded, total, speed, eta, percent, fi, fc, part=idx + 1, parts=n_parts)
+
         self.progress("downloading", force=True)
-        for line in proc.stdout:
-            line = line.rstrip("\r\n")
+        for line in split_glued_lines(proc.stdout):
             if line.startswith("VHPROG "):
                 f = line[7:].split("|")
                 f += [None] * (10 - len(f))
@@ -1083,24 +1193,17 @@ class YtdlpJob(Job):
                 n_parts = max(1, len(weights) or 1)
                 if status == "finished":
                     done_bytes += tot or dl or 0
+                    parts_done = part_index + 1
                     if part_index + 1 >= n_parts:
                         self.progress("downloading", done_bytes, done_bytes, None, 0, 100.0, fi, fc,
                                       force=True, part=part_index + 1, parts=n_parts)
                     continue
-                if len(weights) > 1:
-                    known_total = sum(weights)
-                    before = sum(weights[:part_index])
-                    w = weights[part_index] if part_index < len(weights) else 0
-                    frac = (dl / total_cur) if (dl is not None and total_cur) else 0
-                    percent = 100.0 * (before + w * min(frac, 1.0)) / known_total if known_total else None
-                    downloaded = done_bytes + (dl or 0)
-                    total = done_bytes + (total_cur or 0) + sum(weights[part_index + 1:])
-                else:
-                    percent = None
-                    downloaded = dl
-                    total = total_cur
-                self.progress("downloading", downloaded, total, speed, eta, percent, fi, fc,
-                              part=part_index + 1, parts=n_parts)
+                emit(part_index, dl, total_cur, speed, eta, fi, fc)
+            elif self.use_aria2c and line.startswith("[#"):
+                # aria2c's own readout (yt-dlp only reports when aria2c is done).
+                r = parse_aria2c_readout(line)
+                if r:
+                    emit(parts_done, *r)
             elif line.startswith("VHINFO "):
                 try:
                     f = line[7:].split("|")
@@ -1121,7 +1224,7 @@ class YtdlpJob(Job):
                             # Unknown sizes: assume the video part dominates.
                             weights = [9.0 if i == 0 else 1.0 for i in range(len(ids))]
                 except Exception:
-                    log.exception("VHINFO parse failed: %s", line)
+                    log.exception("job %s: VHINFO parse failed", self.id)
             elif line.startswith("VHPP "):
                 status, _, pp = line[5:].partition("|")
                 if status in ("started", "processing"):
@@ -1152,6 +1255,37 @@ class YtdlpJob(Job):
                 self._finish(max(cands, key=lambda p: p.stat().st_size))
                 return "finished"
         return "failed"
+
+
+_ARIA2C_RX = re.compile(
+    r"\[#\w+\s+([\d.]+)([KMGT]?i?B)/([\d.]+)([KMGT]?i?B)(?:\(\d+%\))?(?:\s+CN:\d+)?"
+    r"(?:\s+DL:([\d.]+)([KMGT]?i?B))?(?:\s+ETA:((?:\d+h)?(?:\d+m)?(?:\d+s)?))?")
+_ARIA2C_UNIT = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3, "TiB": 1024 ** 4}
+
+
+_MARKER_RX = re.compile(r"(?=VH(?:PROG|INFO|FILE|PP) )")
+
+
+def split_glued_lines(stream):
+    """Lines of yt-dlp's output. aria2c ends its last progress line without a line break, so
+    yt-dlp's next line ('VHPROG finished|…') can arrive glued to it: split before each marker."""
+    for chunk in stream:
+        for piece in _MARKER_RX.split(chunk.rstrip("\r\n")):
+            if piece:
+                yield piece
+
+
+def parse_aria2c_readout(line: str):
+    """'[#d97e89 10MiB/29MiB(35%) CN:8 DL:3.7MiB ETA:4s]' -> (downloaded, total, speed, eta seconds)."""
+    m = _ARIA2C_RX.search(line)
+    if not m:
+        return None
+    unit = lambda u: _ARIA2C_UNIT.get(u, 1)  # noqa: E731
+    downloaded = float(m[1]) * unit(m[2])
+    total = float(m[3]) * unit(m[4]) or None  # 0B = size not known yet
+    speed = float(m[5]) * unit(m[6]) if m[5] else None
+    eta = sum(int(n) * {"h": 3600, "m": 60, "s": 1}[u] for n, u in re.findall(r"(\d+)([hms])", m[7] or "")) if m[7] else None
+    return downloaded, total, speed, eta
 
 
 class FfmpegProgressMixin:
@@ -1214,7 +1348,7 @@ class LiveJob(Job, FfmpegProgressMixin):
         if code == 0 and urls:
             return urls[:2]
         if is_manifest:
-            log.info("yt-dlp -g failed for live manifest, using it directly: %s", err[-300:])
+            log.info("yt-dlp -g failed for live manifest, using it directly: %s", last_error_line(err))
             return [url]
         self.stderr_tail += err.splitlines()[-40:]
         raise RuntimeError(humanize_error(err.splitlines()) or "Could not find the live stream URL")
@@ -1308,7 +1442,7 @@ class LiveJob(Job, FfmpegProgressMixin):
                     pass
                 final = target
             else:
-                log.warning("finalize failed (%s), keeping .ts recording", err[-300:])
+                log.warning("finalize failed (%s), keeping .ts recording", last_error_line(err))
                 try:
                     if target.exists():
                         target.unlink()
@@ -1456,6 +1590,10 @@ def tool_versions():
 
 
 def cmd_hello(_):
+    global ARIA2C
+    if not ARIA2C:  # installed since the helper started? ("Check again" in Settings)
+        ARIA2C = find_aria2c()
+        _version_cache.pop("aria2c", None)
     ytv, ffv = tool_versions()
     return {
         "host_version": HOST_VERSION,
@@ -1467,8 +1605,23 @@ def cmd_hello(_):
         "default_download_dir": default_download_dir(),
         "platform": sys.platform,
         "js_runtime": JS_RUNTIME,
+        "aria2c_version": aria2c_version(),
         "log_path": str(LOG_DIR / "host.log"),
     }
+
+
+def aria2c_version() -> str | None:
+    if "aria2c" not in _version_cache:
+        v = None
+        if ARIA2C:
+            try:
+                _, out, _ = run_capture([ARIA2C, "--version"], timeout=20)
+                m = re.search(r"aria2 version (\S+)", out)
+                v = m.group(1) if m else None
+            except Exception:
+                pass
+        _version_cache["aria2c"] = v
+    return _version_cache["aria2c"]
 
 
 def cmd_default_dir(_):
@@ -1496,7 +1649,7 @@ def cmd_probe(msg):
             if info:
                 break
             if i + 1 < len(attempts) and needs_login(lines):
-                log.info("login needed for %s, retrying with the browser's cookies", url)
+                log.info("login needed, retrying with the browser's cookies")
                 continue
             raise RuntimeError(humanize_error(lines))
     finally:
@@ -1783,8 +1936,34 @@ def cmd_update_ytdlp(_):
     return {"output": (out + err).strip()[-4000:], "version": version}
 
 
+def cmd_clear_log(_):
+    """Empty the helper log and its rotated copies (Settings → Local helper → Clear helper log)."""
+    cleared = 0
+    _handler.acquire()
+    try:
+        if _handler.stream:
+            _handler.stream.close()
+            _handler.stream = None  # reopened by the next log line
+        for p in sorted(LOG_DIR.glob("host.log*")):
+            try:
+                p.unlink()
+            except OSError:
+                # Another helper (other browser or profile) has it open: empty it instead.
+                try:
+                    with open(p, "w", encoding="utf-8"):
+                        pass
+                except OSError:
+                    continue
+            cleared += 1
+    finally:
+        _handler.release()
+    log.info("log cleared")
+    return {"cleared": cleared}
+
+
 COMMANDS = {
     "hello": cmd_hello,
+    "clear_log": cmd_clear_log,
     "default_dir": cmd_default_dir,
     "probe": cmd_probe,
     "download": cmd_download,
@@ -1826,13 +2005,15 @@ def clean_stale_temp_dirs(max_age_hours=24):
             try:
                 if d.is_dir() and d.stat().st_mtime < cutoff:
                     shutil.rmtree(d, ignore_errors=True)
-                    log.info("removed stale temp dir %s", d)
+                    log.info("removed a stale temp folder")
             except Exception:
                 pass
+    prune_page_info()
 
 
 def main():
-    log.info("host %s starting (python %s, ffmpeg %s, js %s)", HOST_VERSION, PYTHON, FFMPEG, JS_RUNTIME)
+    log.info("host %s starting (python %s, ffmpeg %s, js runtime %s, aria2c %s)", HOST_VERSION, sys.version.split()[0],
+             "found" if FFMPEG else "missing", (JS_RUNTIME or "none").split(":")[0], "found" if ARIA2C else "missing")
     sys.stdout = open(os.devnull, "w", encoding="utf-8")  # only send() may use the browser channel
     threading.Thread(target=clean_stale_temp_dirs, name="cleanup", daemon=True).start()
     threading.Thread(target=inproc_ytdlp, name="preload-ytdlp", daemon=True).start()  # first probe is faster
@@ -1857,6 +2038,7 @@ def main():
             procs = list(_children)
         for p in procs:
             kill_tree(p)
+        prune_page_info()
         logging.shutdown()
         os._exit(0)
 

@@ -242,6 +242,13 @@ directory = 'example'</pre>
           <li>If the panel shows an analysis error, press <strong>Try again</strong> to analyse the page from scratch.</li>
           <li>Use the error's <strong>Copy details</strong> button to keep the error log.</li>
         </ul>
+        <h3>Downloads are slow</h3>
+        <ul>
+          <li>Install <strong>aria2c</strong> (run <code>winget install aria2.aria2</code>, then <strong>Settings → Local helper → Check again</strong>). It downloads each file in chunks over several connections, which helps a lot on servers that limit the speed per connection.</li>
+          <li><strong>Settings → Downloads → Connections per download</strong> sets how many (8 by default). Streams (HLS/DASH) also download that many pieces at once.</li>
+          <li>YouTube always uses yt-dlp's own downloader: it slows chunked downloads to a crawl.</li>
+          <li>If a site refuses several connections, the download automatically starts over with one.</li>
+        </ul>
         <h3>DRM</h3>
         <p>Paid streaming services protect videos with DRM (Widevine, PlayReady, FairPlay). VideoHelper does not and will not download those.</p>
         <h3>YouTube</h3>
@@ -254,6 +261,8 @@ directory = 'example'</pre>
           <li>Everything stays on this PC: settings, smartnaming rules and history live in the browser's local extension storage; files go to your folder.</li>
           <li>The only network traffic is the normal requests to the video sites themselves (made by your browser and the helper).</li>
           <li>Download history is off unless you turn it on, and you can clear it any time.</li>
+          <li>The helper's log (<code>%LOCALAPPDATA%\VideoHelper\host.log</code>) only records which commands ran and what went wrong: no web addresses, titles or file names. <strong>Settings → Local helper → Clear helper log</strong> empties it.</li>
+          <li>Page analyses are kept in <code>%TEMP%\VideoHelper-info</code> for 20 minutes so downloads start faster (titles and stream links, no cookies). Older ones are deleted when the helper starts, after each analysis and when it exits.</li>
         </ul>
         <p>Use VideoHelper only for content you have the right to download.</p>
       </section>
