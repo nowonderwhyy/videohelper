@@ -999,6 +999,24 @@ class YtdlpJob(Job):
         except (TypeError, ValueError):
             return 1
 
+    MEDIA_EXTS = {"mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "ts", "3gp", "ogv", "wmv", "mpg", "mpeg",
+                  "mp3", "m4a", "aac", "opus", "ogg", "oga", "wav", "flac", "weba", "mka"}
+
+    def _finish(self, path: Path):
+        # Links like video.php?id=1 give the file a script extension (allowed via --compat-options
+        # allow-unsafe-ext): rename it to a media extension right away.
+        ext = path.suffix.lower().lstrip(".")
+        if path.exists() and ext not in self.MEDIA_EXTS:
+            want = str(self.spec.get("ext") or "").lower()
+            want = want if want in self.MEDIA_EXTS else ("m4a" if self.spec.get("audio_only") else "mp4")
+            target = unique_path(path.with_suffix("." + want))
+            try:
+                path.rename(target)
+                path = target
+            except OSError:
+                log.warning("job %s: could not rename a file with an unusual extension", self.id)
+        super()._finish(path)
+
     def _aria2c_failed(self) -> bool:
         return self.use_aria2c and any("aria2c exited with code" in ln for ln in self.stderr_tail[-40:])
 
@@ -1014,6 +1032,7 @@ class YtdlpJob(Job):
         args += ["--print", "before_dl:VHINFO %(requested_formats.:.format_id)j|%(requested_formats.:.filesize)j|"
                             "%(requested_formats.:.filesize_approx)j|%(filesize)j|%(filesize_approx)j"]
         args += ["--print", "after_move:VHFILE %(filepath)s"]
+        args += ["--compat-options", "allow-unsafe-ext"]  # e.g. video.php links; renamed in _finish()
 
         audio_only, container, audio_format = self.output_targets()
 
