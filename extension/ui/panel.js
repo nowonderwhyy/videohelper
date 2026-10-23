@@ -13,6 +13,8 @@ function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null || v === false) continue;
+    // Icon-only buttons: screen readers read the tooltip.
+    if (k === 'tooltip' && !(attrs['aria-label'])) el.setAttribute('aria-label', v);
     if (k === 'class') el.className = v;
     else if (k === 'text') el.textContent = v;
     else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
@@ -156,13 +158,17 @@ async function copyText(text) {
   }
 }
 
-async function doAction(m, action, filename) {
+async function doAction(m, action, filename, button) {
   if (action === 'copy') return copyText(m.url);
+  if (button) button.disabled = true; // no second job from a double click
+  if (action === 'download_as') toast('Choose where to save the file…');
   try {
     const res = await call('action', { media_hash: m.hash, action, variant: m.selected || 0, filename });
-    if (res?.cancelled) return;
+    if (res?.duplicate) toast('Already downloading');
   } catch (e) {
     toast(e.message);
+  } finally {
+    if (button) button.disabled = !!m.has_drm;
   }
 }
 
@@ -197,16 +203,18 @@ function buildMain() {
   R.loadingSub = h('p', { class: 'sub' });
   R.probeRetry = h('button', { hidden: true, onclick: () => send('scan_page') }, icon('retry'), h('span', {}, 'Try again'));
   R.loading = h('vbox', { id: 'loading', xalign: 'center' }, h('img', { src: '../icons/logo-128.png', alt: '' }), R.loadingText, R.loadingSub, R.probeRetry);
+  // Shown under the list when yt-dlp is still analysing a page that already has media listed.
+  R.probing = h('hbox', { id: 'probing', hidden: true, role: 'status' }, h('span', { class: 'spinner' }), h('span', {}, 'Analysing page with yt-dlp…'));
   R.nomedia = h('vbox', { id: 'nomedia', class: 'card roundedbox', hidden: true },
     h('hbox', { xalign: 'start' },
       h('p', { class: 'title' }, 'Can’t see the media you’re looking for?'),
       h('spacer', { flex: '1' }),
-      h('button', { class: 'icon', onclick: () => { showNomedia = false; render(); } }, icon('close')),
+      h('button', { class: 'icon', 'aria-label': 'Close', onclick: () => { showNomedia = false; render(); } }, icon('close')),
     ),
     h('p', { class: 'desc' }, 'Start the video (and skip ads if any) to help detect the media. You can also reload the page, or let yt-dlp analyse it.'),
     h('hbox', { pack: 'end', wrap: true },
       h('button', { tooltip: 'Reload the page without cache', class: 'tip-up', onclick: () => send('force_reload') }, 'Force detection'),
-      h('button', { class: 'primary tip-up-left', tooltip: 'Ask the local helper (yt-dlp) to find videos on this page', onclick: () => { send('scan_page'); toast('Analysing page with yt-dlp…'); } }, icon('scan'), h('span', {}, 'Scan page with yt-dlp')),
+      h('button', { class: 'primary tip-up-left', tooltip: 'Ask the local helper (yt-dlp) to find videos on this page', onclick: () => { send('scan_page'); showNomedia = false; render(); } }, icon('scan'), h('span', {}, 'Scan page with yt-dlp')),
     ),
   );
   R.downloadedContainer = h('vbox', { id: 'downloaded_container', class: 'roundedbox' });
@@ -218,7 +226,7 @@ function buildMain() {
       h('button', { class: 'link', onclick: () => openPage('ui/history.html') }, 'show all'),
     ),
   );
-  R.boxMain = h('vbox', { id: 'box_main' }, R.tos, R.helperBanner, R.rmAllBox, R.notifications, R.media, R.loading, h('spacer', { flex: '1' }), R.nomedia, R.downloaded);
+  R.boxMain = h('vbox', { id: 'box_main' }, R.tos, R.helperBanner, R.rmAllBox, R.notifications, R.media, R.probing, R.loading, h('spacer', { flex: '1' }), R.nomedia, R.downloaded);
 
   R.helperDot = h('span', { class: 'helper-dot' });
   R.btnHistory = h('button', { tooltip: 'Show download history', class: 'tip-up-left', onclick: () => openPage('ui/history.html') }, icon('history'));
@@ -402,7 +410,7 @@ function createMediaCard() {
   });
   r.mainBtn.addEventListener('click', () => {
     const m = el._media;
-    doAction(m, actionFor(m), r.fname.textContent.trim());
+    doAction(m, actionFor(m), r.fname.textContent.trim(), r.mainBtn);
   });
   r.menuSelect.addEventListener('change', () => {
     const v = r.menuSelect.value;
@@ -475,7 +483,9 @@ function updateMediaCard(el, m) {
 
   setThumb(r, m.hash, m.thumbnail_url);
   r.meta.replaceChildren(...metaChips(m, size));
+  const saved = S.completed.find((c) => c.status === 'finished' && c.media_hash === m.hash && c.kind !== 'reencode');
   r.tags.replaceChildren(...typeTags(m));
+  if (saved) r.tags.append(h('span', { class: 'tag saved', title: `Already downloaded: ${saved.filename}` }, '✓ saved'));
   r.dir.textContent = m.subdir ? `${m.subdir.replace(/\\/g, '/')}/` : '';
   if (document.activeElement !== r.fname) r.fname.textContent = m.filename || 'video';
   r.ext.textContent = ext;
@@ -518,7 +528,9 @@ function updateMediaCard(el, m) {
     buildMenuOptions(r.menuSelect, action);
     r.menuSelect.dataset.action = action;
   }
-  r.mainBtn.setAttribute('tooltip', m.manifest_error ? `Manifest not readable here (${m.manifest_error}); the helper will try anyway.` : `${ACTION_UI[action].label} (${v?.label || ext})`);
+  const tip = m.manifest_error ? `Manifest not readable here (${m.manifest_error}); the helper will try anyway.` : `${ACTION_UI[action].label} (${v?.label || ext})`;
+  r.mainBtn.setAttribute('tooltip', tip);
+  r.mainBtn.setAttribute('aria-label', tip);
 }
 
 // ---- downloading cards --------------------------------------------------------------
@@ -602,8 +614,18 @@ function updateJobCard(el, job) {
   }
   r.left.textContent = left;
   r.right.textContent = right;
+  // Full numbers on hover (the bar itself has room for the essentials only).
+  const sizes = p.downloaded && p.total ? `${formatBytes(p.downloaded)} of ${formatBytes(p.total)}` : formatBytes(p.downloaded);
+  r.progress.title = [left, sizes, right].filter(Boolean).join(' · ');
+  // Leaving the full-width "waiting" bar: jump to the real value instead of sliding down to it.
+  const jump = !undefinedBar && r.bar.classList.contains('undefined');
+  if (jump) r.bar.style.transition = 'none';
   r.bar.classList.toggle('undefined', undefinedBar);
   r.bar.style.transform = undefinedBar ? '' : `translateX(-${100 - Math.max(0, Math.min(100, pct || 0))}%)`;
+  if (jump) {
+    void r.bar.offsetWidth; // apply the jump before turning the transition back on
+    r.bar.style.transition = '';
+  }
   r.stop.disabled = !!job.stopping;
 }
 
@@ -649,7 +671,14 @@ function createDone() {
   r.dismiss.addEventListener('click', () => send('completed', { completed_id: id(), what: 'dismiss' }));
   r.play.addEventListener('click', () => call('completed', { completed_id: id(), what: 'play' }).catch((e) => toast(e.message)));
   r.dir.addEventListener('click', () => call('completed', { completed_id: id(), what: 'reveal' }).catch((e) => toast(e.message)));
+  r.fname.addEventListener('click', () => {
+    if (el._c.status !== 'failed' && el._c.path) call('completed', { completed_id: id(), what: 'play' }).catch((e) => toast(e.message));
+  });
   return el;
+}
+
+function folderName(dir) {
+  return (dir || '').split(/[\\/]/).filter(Boolean).pop() || dir || '';
 }
 
 function updateDone(el, c) {
@@ -658,8 +687,12 @@ function updateDone(el, c) {
   const failed = c.status === 'failed';
   el.classList.toggle('failed', failed);
   r.fname.textContent = c.filename ? (c.filename.includes('.') || !c.ext ? c.filename : `${c.filename}.${c.ext}`) : c.title || 'download';
-  r.sub.textContent = failed ? '' : [formatBytes(c.size), c.quality_label, c.dir].filter(Boolean).join(' · ');
+  r.sub.textContent = failed ? '' : [formatBytes(c.size), c.quality_label, c.dir ? `in ${folderName(c.dir)}` : ''].filter(Boolean).join(' · ');
+  r.sub.title = c.path || '';
   show(r.sub, !failed);
+  const playable = !failed && !!c.path;
+  r.fname.classList.toggle('playable', playable);
+  r.fname.title = playable ? `Play ${c.path}` : '';
   r.error.textContent = failed ? c.error || 'Download failed' : '';
   show(r.error, failed);
   const host = hostnameOf(c.page_url);
@@ -679,7 +712,7 @@ function updateDone(el, c) {
 function createNotification() {
   const r = {};
   const el = h('div', { class: 'card roundedbox notification' },
-    h('hbox', { xalign: 'start' }, (r.title = h('p', { class: 'title' })), h('spacer', { flex: '1' }), (r.dismiss = h('button', { class: 'icon' }, icon('close')))),
+    h('hbox', { xalign: 'start' }, (r.title = h('p', { class: 'title' })), h('spacer', { flex: '1' }), (r.dismiss = h('button', { class: 'icon', 'aria-label': 'Dismiss notification' }, icon('close')))),
     (r.desc = h('p', { class: 'desc' })),
     (r.buttons = h('hbox', { class: 'buttons', pack: 'end', wrap: true },
       (r.origin = h('button', { class: 'origin', tooltip: 'Open source tab' }, (r.fav = h('div', { class: 'favicon' })), (r.host = h('span', {})))),
@@ -755,9 +788,10 @@ function renderMain() {
   );
 
   const nothing = items.length === 0;
+  const probe = S.tab.probe;
   show(R.loading, nothing);
+  show(R.probing, !nothing && probe?.status === 'running');
   if (nothing) {
-    const probe = S.tab.probe;
     R.loadingSub.className = 'sub';
     show(R.probeRetry, probe?.status === 'error' && !isRestrictedUrl(S.tab.url));
     if (isRestrictedUrl(S.tab.url)) {
@@ -888,7 +922,7 @@ function buildSettings() {
   R2.helperOutput = h('pre', { class: 'output', hidden: true });
   R2.dirPath = h('span', { class: 'path' });
   R2.subdir = h('input', { type: 'text', placeholder: 'MyVideos/', autocomplete: 'off', spellcheck: 'false' });
-  R2.subdirWarn = h('span', { class: 'warning-left', hidden: true }, 'The sub-directory you specified is not valid.');
+  R2.subdirWarn = h('span', { class: 'warning-left', hidden: true }, 'That subfolder name isn’t valid (no .. or : * ? " < > |).');
   R2.subdir.addEventListener('change', () => {
     const v = R2.subdir.value.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
     const bad = /(^|\/)\.\.(\/|$)|[:*?"<>|]/.test(v);
@@ -934,20 +968,21 @@ function buildSettings() {
     card('Downloads',
       h('div', { class: 'group' },
         bindMkvCheckbox(),
-        bindCheckbox('show_desktop_notifications', 'Show notification when download is complete'),
+        bindCheckbox('show_desktop_notifications', 'Show a desktop notification when a download finishes or fails'),
         bindNumber('max_concurrent_downloads', 'Max concurrent downloads', 1, 16),
         h('h3', {}, 'Preferred video quality'),
         ...bindRadios('preferred_quality', [[null, 'Highest (slow download, high resolution)'], [1080, '1080p (good default)'], [720, '720p (fast download, low resolution)'], [480, '480p (faster download, lower resolution)']]),
         h('h3', {}, 'Audio downloads'),
         ...bindRadios('audio_format', [['mp3', 'MP3 (plays everywhere)'], ['m4a', 'M4A (original AAC audio, no re-encoding when possible)']]),
-        h('h3', {}, 'Download Directory'),
-        h('p', {}, 'Videos are saved in this folder on your PC. You can also specify a sub-directory. Website-specific download directories can be set with Smartnaming.'),
+        h('h3', {}, 'Download folder'),
+        h('p', {}, 'Videos are saved in this folder on your PC. You can also specify a subfolder. Website-specific folders can be set with Smartnaming.'),
         h('div', { class: 'row' }, R2.dirPath),
         h('div', { class: 'row' },
           h('button', { onclick: () => call('choose_folder').then((r) => r?.path && toast('Folder saved')).catch((e) => toast(e.message)) }, icon('folder'), h('span', {}, 'Choose folder…')),
-          h('button', { onclick: () => setSettings({ download_dir: '' }) }, 'Use my Downloads folder'),
+          h('button', { onclick: () => call('show_dir').catch((e) => toast(e.message)) }, 'Open'),
+          (R2.resetDir = h('button', { onclick: () => setSettings({ download_dir: '' }) }, 'Use my Downloads folder')),
         ),
-        h('label', {}, h('span', {}, 'Download subdirectory:'), R2.subdir),
+        h('label', {}, h('span', {}, 'Subfolder:'), R2.subdir),
         R2.subdirWarn,
         h('button', { onclick: () => openPage('ui/smartnaming.html') }, 'Smartnaming'),
       ),
@@ -984,7 +1019,7 @@ function buildSettings() {
         h('h3', {}, 'Media preview'),
         ...bindRadios('preview_mode', [['none', 'Disabled'], ['video', 'Short video preview'], ['image', 'Image']]),
         h('h3', {}, 'Theme'),
-        ...bindRadios('ui_theme', [['system', 'system'], ['dark', 'dark'], ['light', 'light']]),
+        ...bindRadios('ui_theme', [['system', 'Same as system'], ['dark', 'Dark'], ['light', 'Light']]),
         h('h3', {}, 'Window size'),
         ...bindRadios('popup_size', [['small', 'Small'], ['medium', 'Medium'], ['big', 'Big']]),
         h('h3', {}, 'Text size'),
@@ -1006,7 +1041,7 @@ function buildSettings() {
     ),
     card('Controls',
       h('div', { class: 'group' },
-        h('button', { onclick: () => send('restart') }, 'Reload addon'),
+        h('button', { onclick: () => send('restart') }, 'Restart extension'),
         h('button', { onclick: () => { if (confirm('Reset all settings to their defaults?')) call('reset_settings').then(() => toast('Settings reset')); } }, 'Reset settings'),
       ),
     ),
@@ -1047,6 +1082,7 @@ function renderSettings() {
     : st === 'error' ? helper.message || '' : '';
   show(R2.helperHint, !!R2.helperHint.textContent);
   R2.dirPath.textContent = settings.download_dir || info.default_download_dir || 'Your Downloads folder';
+  show(R2.resetDir, !!settings.download_dir);
   for (const fn of updaters) fn();
 }
 
@@ -1083,6 +1119,12 @@ async function main() {
   const forced = Number(new URLSearchParams(location.search).get('tab'));
   if (forced) tabId = forced;
   connect();
+  // Esc leaves Settings (an edit in progress handles its own Esc first).
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || e.defaultPrevented || !R.viewSettings || R.viewSettings.hidden) return;
+    e.preventDefault();
+    showSettings(false);
+  });
   if (DOCK === 'sidebar') {
     chrome.tabs.onActivated.addListener((info) => {
       if (info.windowId !== windowId) return;

@@ -29,6 +29,13 @@ body { display: flex; overflow: hidden; }
 #loading .sub.error { color: var(--red-500); }
 @keyframes jump { from { transform: translateY(0); } to { transform: translateY(4px); } }
 
+#probing { align-items: center; justify-content: center; gap: var(--spacing-medium); margin: var(--spacing-large) var(--spacing-large) 0; font-size: 0.85rem; color: light-dark(var(--neutral-500), var(--neutral-400)); }
+#probing .spinner { width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin 800ms linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  #probing .spinner, #loading > img { animation: none; }
+}
+
 .notice { padding: var(--spacing-large); gap: var(--spacing-medium); }
 .notice p { margin: 0; }
 .notice .title { font-weight: 600; }
@@ -96,6 +103,7 @@ body { display: flex; overflow: hidden; }
 }
 
 .tag.live { border-color: var(--red-600); color: light-dark(var(--red-600), var(--red-500)); background: transparent; }
+.tag.saved { border-color: var(--green-600); color: light-dark(var(--green-600), var(--green-500)); background: transparent; cursor: default; }
 
 .media_hbox { gap: var(--spacing-medium); align-items: center; margin-top: var(--spacing-small); }
 .media .spacer { flex: 1; }
@@ -198,6 +206,8 @@ body { display: flex; overflow: hidden; }
 .done .tools > button:last-child { border-radius: 0 100px 100px 0; border-right-width: calc(2 * var(--hardware-pixel)); }
 .done .tools > button:only-child { border-radius: 100px; }
 .done.failed .fname { text-decoration: line-through; opacity: 0.8; }
+.done .fname.playable { cursor: pointer; }
+.done .fname.playable:hover { text-decoration: underline; }
 .origin { display: inline-flex; align-items: center; gap: var(--spacing-medium); max-width: 100%; overflow: hidden; }
 .origin .favicon {
   border-radius: var(--spacing-small); background-color: white; background-repeat: no-repeat; background-size: 16px 16px; background-position: center;

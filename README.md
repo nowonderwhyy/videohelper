@@ -23,14 +23,16 @@ To remove the helper, run `helper\uninstall.bat` and remove the extension from t
 
 - **Detection**: direct files (MP4, WebM, MP3…), HLS (`.m3u8`) and DASH (`.mpd`) streams, with
   every quality listed. Sites such as YouTube, Vimeo, X, TikTok, Instagram, Reddit and Twitch are
-  analysed with yt-dlp. The toolbar icon turns blue and shows how many media were found.
+  analysed with yt-dlp. The toolbar icon turns blue and shows how many media were found, or the
+  download progress (%) while a download from that tab is running.
 - **Panel** (popup or sidebar): thumbnail or short video preview, duration, size, quality picker,
   rename in place, and the blue **Download** button with a menu:
   *Download*, *Download as…*, *Download audio* (MP3 or M4A), *Copy URL*. Each one can be made
   the default ("Always…"), and audio can be the default for one site only.
 - **Progress** with speed and time left, **Stop**, a recording mode for live streams, and a
   **Complete** list with Play, Show in folder, Retry, Delete file and Convert (for files that
-  won't play).
+  won't play). Videos you already saved are marked **✓ saved**, and a failed download shows a
+  desktop notification with a **Retry** button.
 - **History** page (optional, stays on this PC), **Smartnaming** rules for file names and
   per-site folders, a **Details** page for each media, desktop notifications, right-click menu
   commands, and keyboard shortcuts (Alt+Up opens the panel, Alt+Down runs the default action).

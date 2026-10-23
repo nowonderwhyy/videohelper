@@ -120,6 +120,8 @@ function jobFromMedia(media, request, action, variant) {
     thumbnail_url: media.thumbnail_url || null,
     type: media.type,
     live: !!media.live,
+    variant_index: media.selected || 0,
+    output_kind: request.audio_only && action === 'download_audio' ? 'audio' : 'video',
     quality_label: request.audio_only ? `${String(request.audio_format || 'mp3').toUpperCase()} audio` : variant?.label || null,
     size_estimate: request.audio_only ? null : variant?.size || media.size || null,
     incognito: !!media.incognito,
@@ -134,6 +136,12 @@ export async function startMediaAction(media, { action, variantIndex, filename }
   if (media.has_drm) throw new Error('This media is DRM protected. VideoHelper does not download DRM content.');
   if (action === 'copy') return { copy: media.type === 'ytdlp' ? media.url : media.url };
   if (variantIndex != null) media.selected = variantIndex;
+  // A double click (or the shortcut pressed twice) must not start the same download twice.
+  const kind = action === 'download_audio' ? 'audio' : 'video';
+  const running = [...state.jobs.values()].find(
+    (j) => j.media_hash === media.hash && j.tab_id === media.tab_id && j.variant_index === (media.selected || 0) && j.output_kind === kind,
+  );
+  if (running && action !== 'download_as') return { job_id: running.job_id, duplicate: true };
   if (filename) {
     media.filename = sanitizeFilename(filename);
     media.user_renamed = true;
@@ -178,7 +186,8 @@ async function launch(job) {
       await native.request('download', job.request, 60_000);
     }
   } catch (e) {
-    failJob(job, String(e.message || e), '');
+    const missing = native.status === 'missing';
+    failJob(job, missing ? 'The local helper isn’t installed. Run helper\\install.bat, then try again.' : String(e.message || e), '');
   }
 }
 
@@ -298,7 +307,7 @@ async function finishJob(job, evt) {
       title: job.title || filename,
       media_url: job.request?.url || null,
       media_type: job.type,
-      thumbnail_url: job.thumbnail_url && !job.thumbnail_url.startsWith('data:') ? job.thumbnail_url : null,
+      thumbnail_url: historyThumbnail(job),
       quality_label: job.quality_label,
       action: job.action,
       // Cookies are stripped; they are collected again from the browser on re-download.
@@ -321,12 +330,32 @@ async function finishJob(job, evt) {
   }
 }
 
+// Web thumbnail, or the small preview frame made by the helper (HLS/DASH streams have no thumbnail).
+function historyThumbnail(job) {
+  if (job.thumbnail_url && !job.thumbnail_url.startsWith('data:')) return job.thumbnail_url;
+  const image = job.media_hash ? state.previews.get(job.media_hash)?.image : null;
+  return image && image.length < 80_000 ? image : null;
+}
+
 function failJob(job, error, logTail) {
   state.jobs.delete(job.job_id);
   native.release(`job:${job.job_id}`);
   const entry = completedFrom(job, { status: 'failed', error, log_tail: logTail || '' });
   state.completed.unshift(entry);
   state.completed = state.completed.slice(0, 50);
+  const s = state.settings;
+  if (job.incognito ? s.show_desktop_notifications_private : s.show_desktop_notifications) {
+    // The panel is usually closed during a download, so say it outside the browser too.
+    chrome.notifications.create(`fail:${entry.id}`, {
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('icons/logo-128.png'),
+      title: 'Download failed',
+      message: `${job.filename}.${job.ext || ''}`.replace(/\.$/, ''),
+      contextMessage: error.slice(0, 120),
+      buttons: [{ title: 'Retry' }],
+      priority: 1,
+    }).catch(() => {});
+  }
   const drm = /drm/i.test(error);
   // Sites like YouTube change often; an outdated yt-dlp is the usual cause of 403s there.
   const staleYtdlp = job.type === 'ytdlp' && /403|forbidden/i.test(error);
@@ -366,6 +395,7 @@ export async function retryCompleted(id) {
     request.cookies = await cookiesFor([request.url, c.page_url], c.incognito, c.tab_id);
   }
   if (!request.url) throw new Error('Nothing to retry.');
+  chrome.notifications.clear(`fail:${id}`);
   state.completed = state.completed.filter((x) => x.id !== id);
   state.notifications = state.notifications.filter((n) => n.retry_id !== id);
   const job = {
@@ -501,15 +531,30 @@ export function clearCompleted() {
 export function initDownloads() {
   native.onEvent(handleNativeEvent);
   chrome.notifications.onClicked.addListener((nid) => {
-    if (!nid.startsWith('done:')) return;
-    const c = completedById(nid.slice(5));
-    if (c?.path) native.request('reveal', { path: c.path }).catch(() => {});
+    if (nid.startsWith('done:')) {
+      const c = completedById(nid.slice(5));
+      if (c?.path) native.request('reveal', { path: c.path }).catch(() => {});
+    } else if (nid.startsWith('fail:')) {
+      const c = completedById(nid.slice(5));
+      if (c?.page_url) openOrFocus(c.page_url);
+    } else return;
     chrome.notifications.clear(nid);
   });
   chrome.notifications.onButtonClicked.addListener((nid, idx) => {
-    if (!nid.startsWith('done:')) return;
-    const c = completedById(nid.slice(5));
-    if (c?.path) native.request(idx === 0 ? 'open_file' : 'reveal', { path: c.path }).catch(() => {});
+    if (nid.startsWith('done:')) {
+      const c = completedById(nid.slice(5));
+      if (c?.path) native.request(idx === 0 ? 'open_file' : 'reveal', { path: c.path }).catch(() => {});
+    } else if (nid.startsWith('fail:')) {
+      retryCompleted(nid.slice(5)).catch(() => {});
+    } else return;
     chrome.notifications.clear(nid);
   });
+}
+
+async function openOrFocus(url) {
+  const tabs = await chrome.tabs.query({});
+  const found = tabs.find((t) => t.url === url);
+  if (!found) return chrome.tabs.create({ url });
+  await chrome.tabs.update(found.id, { active: true });
+  await chrome.windows.update(found.windowId, { focused: true });
 }

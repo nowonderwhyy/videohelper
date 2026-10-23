@@ -9,15 +9,35 @@ const ICON_GREY = { 16: 'icons/logo-grey-16.png', 32: 'icons/logo-grey-32.png', 
 
 // ---- Badge -------------------------------------------------------------------
 
-const badgeCache = new Map(); // tabId -> count
+const badgeCache = new Map(); // tabId -> badge signature
+const BADGE_COUNT_COLOR = '#0284c7';
+const BADGE_PROGRESS_COLOR = '#16a34a';
+
+// While a tab has downloads running, its badge shows their progress (the panel is usually
+// closed by then); otherwise it shows how many media were found.
+function downloadBadge(tabId) {
+  const jobs = [...state.jobs.values()].filter((j) => j.tab_id === tabId);
+  if (!jobs.length) return null;
+  const pcts = jobs.map((j) => j.progress?.percent ?? (j.progress?.total ? (100 * (j.progress.downloaded || 0)) / j.progress.total : null)).filter((p) => p != null);
+  if (jobs.some((j) => j.status === 'recording')) return { text: 'REC', title: 'Recording a live stream' };
+  if (!pcts.length) return { text: '…', title: `Downloading ${jobs.length} file${jobs.length > 1 ? 's' : ''}` };
+  const pct = Math.min(99, Math.floor(pcts.reduce((a, b) => a + b, 0) / pcts.length));
+  return { text: `${pct}%`, title: `Downloading ${jobs.length > 1 ? `${jobs.length} files` : ''} ${pct}%`.replace(/\s+/g, ' ') };
+}
 
 export function updateBadges() {
   for (const [tabId, tab] of state.tabs) {
     const count = [...tab.media.values()].filter((m) => !m.dismissed).length;
-    if (badgeCache.get(tabId) === count) continue;
-    badgeCache.set(tabId, count);
-    chrome.action.setBadgeText({ tabId, text: count ? String(count) : '' }).catch(() => {});
-    chrome.action.setIcon({ tabId, path: count ? ICON_COLOR : ICON_GREY }).catch(() => {});
+    const dl = downloadBadge(tabId);
+    const text = dl ? dl.text : count ? String(count) : '';
+    const sig = `${text}|${count > 0 || !!dl}`;
+    if (badgeCache.get(tabId) === sig) continue;
+    badgeCache.set(tabId, sig);
+    chrome.action.setBadgeText({ tabId, text }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ tabId, color: dl ? BADGE_PROGRESS_COLOR : BADGE_COUNT_COLOR }).catch(() => {});
+    chrome.action.setIcon({ tabId, path: count || dl ? ICON_COLOR : ICON_GREY }).catch(() => {});
+    const title = dl ? `VideoHelper – ${dl.title}` : count ? `VideoHelper – ${count} media found` : 'VideoHelper';
+    chrome.action.setTitle({ tabId, title }).catch(() => {});
   }
   for (const tabId of [...badgeCache.keys()]) {
     if (!state.tabs.has(tabId)) badgeCache.delete(tabId);

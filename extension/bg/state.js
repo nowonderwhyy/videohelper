@@ -119,6 +119,8 @@ export function panelPorts() {
 let broadcastTimer = null;
 let lastBroadcast = 0;
 
+// Throttled to one update per 200 ms. Panels and the change hooks (badge, menus) run on the
+// trailing edge, so they always see the final state, e.g. a job that ended mid-throttle.
 export function broadcast() {
   persistSoon();
   if (broadcastTimer) return;
@@ -127,8 +129,14 @@ export function broadcast() {
     broadcastTimer = null;
     lastBroadcast = Date.now();
     for (const p of ports) sendState(p);
+    onChangeHooks.forEach((fn) => {
+      try {
+        fn();
+      } catch (e) {
+        console.warn('state hook', e);
+      }
+    });
   }, wait);
-  onChangeHooks.forEach((fn) => fn());
 }
 
 const onChangeHooks = new Set();

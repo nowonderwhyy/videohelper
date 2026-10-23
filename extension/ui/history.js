@@ -82,10 +82,11 @@ function renderEntry(entry) {
   info.className = 'info';
   const name = entry.filename || (entry.path ? entry.path.split(/[\\/]/).pop() : '') || entry.title || 'Untitled';
   const metaParts = [];
-  if (entry.dir) metaParts.push(entry.dir);
+  // Short facts first; the folder path is long and gets cut off at the end.
   if (entry.size) metaParts.push(formatBytes(entry.size));
   if (entry.quality_label) metaParts.push(entry.quality_label);
   if (entry.timestamp) metaParts.push(new Date(entry.timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }));
+  if (entry.dir) metaParts.push(entry.dir);
   info.innerHTML = `
     <p class="filename" title="${escapeHtml(entry.path || name)}">${escapeHtml(name)}${
       isMissing ? '<span class="missing-chip" title="The file was moved or deleted">missing</span>' : ''
