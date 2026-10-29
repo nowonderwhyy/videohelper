@@ -136,7 +136,9 @@ async function init() {
   }
 
   try {
-    media = await chrome.runtime.sendMessage({ type: 'get_media', tab_id: tabId, media_hash: mediaHash });
+    // The background replies { ok, result }; result is the media (or null when it's gone).
+    const res = await chrome.runtime.sendMessage({ type: 'get_media', tab_id: tabId, media_hash: mediaHash });
+    media = res?.ok ? res.result : null;
   } catch (e) {
     showGone(`The extension background did not answer (${e && e.message ? e.message : e}).`);
     return;
@@ -147,7 +149,7 @@ async function init() {
   }
 
   $('loading').hidden = true;
-  document.title = `${media.title || media.filename || 'Media'} - Media Details`;
+  document.title = `${media.title || media.filename || 'Media'} - Media details`;
   $('media_title').textContent = media.title || media.filename || media.url || 'Untitled media';
   $('media_title').title = $('media_title').textContent;
   $('toolbar').hidden = false;

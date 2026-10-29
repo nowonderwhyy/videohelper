@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "VideoHelper",
   "short_name": "VideoHelper",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Download videos from the web. Detection happens in the browser, downloading happens locally on your PC.",
   "author": "Paul Konetski",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuq1lk22xBTT4SL9JbpD5L3XVOnZ0tVSR4hATOoLs35GKO6qNW7OrzF+XMlZfuF3nHw/aEvQKAPLcXSa6bnd6Kd6mUlqi0leSOP4mIt8an4D5N1jOXfZLl/G0Q2jIzZNPY88Q3KCeTLy8v0hPQ1A/P+hSMimUMA8fSuu6DNyuge+oz3AmyGjaA1UuYp2qgVjy78wDkGGHNPU9k9qz8E7w3kqU5JnyWjDswBSo8jx6KIrQXMiyrTORmasdeXL0NxHkuENZxGxShtFOK7ZSanYg1e2WTWmCpxbNsUX0rsrRUJ48eLWQfjtRKhfHRGAOpLYZdEJtPGUgRNerp2w3fV8uwwIDAQAB",

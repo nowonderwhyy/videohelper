@@ -14,6 +14,7 @@ Nothing but framed messages may ever be written to stdout.
 from __future__ import annotations
 
 import base64
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import hashlib
@@ -21,6 +22,7 @@ import importlib.metadata
 import json
 import logging
 import logging.handlers
+import math
 import os
 import re
 import shutil
@@ -33,7 +35,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-HOST_VERSION = "1.0.0"
+HOST_VERSION = "1.1.0"
 HERE = Path(__file__).resolve().parent
 # The browser channel. main() points sys.stdout elsewhere so that nothing else
 # (for example yt-dlp running inside this process) can write into it.
@@ -280,14 +282,14 @@ _children_lock = threading.Lock()
 _children: set[subprocess.Popen] = set()
 
 
-def spawn(args, *, stdin=subprocess.DEVNULL, text=True) -> subprocess.Popen:
+def spawn(args, *, stdin=subprocess.DEVNULL, text=True, env=None, name=None) -> subprocess.Popen:
     """Start a hidden child process with piped stdout/stderr."""
-    log.info("spawn %s", _tool_name(args))
+    log.info("spawn %s", name or _tool_name(args))
     kwargs = dict(
         stdin=stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=CHILD_ENV,
+        env=env or CHILD_ENV,
         # Fixed working dir: python -m puts the cwd on sys.path, so never run children
         # from a folder that might contain stray .py files.
         cwd=str(HERE),
@@ -330,9 +332,10 @@ def kill_tree(proc: subprocess.Popen | None):
             pass
 
 
-def run_capture(args, timeout=60) -> tuple[int, str, str]:
-    """Run a hidden child to completion; returns (code, stdout, stderr)."""
-    proc = spawn(args)
+def run_capture(args, timeout=60, *, ytdlp=False) -> tuple[int, str, str]:
+    """Run a hidden child to completion; returns (code, stdout, stderr).
+    ytdlp=True: args are a yt-dlp command, which may run in the spare process (see spawn_ytdlp)."""
+    proc = spawn_ytdlp(args) if ytdlp else spawn(args)
     try:
         out, err = proc.communicate(timeout=timeout)
         return proc.returncode, out, err
@@ -449,7 +452,7 @@ def run_ytdlp_query(url: str, spec: dict, workdir: Path, base_args: list[str], t
     attempts = cookie_attempts(url, bool(spec.get("cookies") or spec.get("cookie_header")))
     for i, use in enumerate(attempts):
         args = base_args + ytdlp_request_args(spec, workdir, use) + ["--", url]
-        code, out, err = run_capture(args, timeout=timeout)
+        code, out, err = run_capture(args, timeout=timeout, ytdlp=True)
         if code == 0 and out.strip():
             return code, out, err
         if i + 1 < len(attempts) and needs_login(err.splitlines()):
@@ -480,6 +483,7 @@ def inproc_ytdlp():
                 same = os.path.normcase(os.path.realpath(sys.executable)) == os.path.normcase(os.path.realpath(PYTHON))
                 if same and CONFIG.get("inprocess_probe", True):
                     import yt_dlp  # noqa: PLC0415 (slow import, done once)
+                    exec(FAST_CERTS, {})  # ~0.5 s off every page analysis (see FAST_CERTS)
                     _ytdlp_mod = yt_dlp
                     _inproc_state = True
             except Exception:
@@ -605,6 +609,135 @@ def saved_page_info(url: str | None) -> Path | None:
     except OSError:
         pass
     return None
+
+
+# --------------------------------------------------------------------------
+# Speed: a spare yt-dlp process
+# --------------------------------------------------------------------------
+# A yt-dlp child needs ~1.4 s before it does anything: starting Python, importing yt-dlp and
+# matching the first link against every supported site. While the browser is connected, one
+# spare process has done that already and waits for a download's arguments on stdin. It is an
+# ordinary child (kill-on-close job, kill_tree), and it quits when the helper's end of the
+# pipe closes. config.json "spare_ytdlp": false turns it off.
+
+# yt-dlp loads certifi's list of trusted certificates for every run. OpenSSL 3 takes ~0.5 s to
+# read that file by name, but ~0.05 s to read the same certificates as text, so hand yt-dlp the
+# text. Same trust list, same checks. Run in the spare process and after the host imports yt-dlp;
+# if yt-dlp changes this code, it does nothing.
+FAST_CERTS = r'''
+try:
+    from yt_dlp.networking import _helper as _h
+    if _h.certifi and not getattr(_h.ssl_load_certs, "vh_fast", False):
+        _load_file = _h.ssl_load_certs
+        with open(_h.certifi.where(), "rb") as _f:
+            _pem = _f.read().decode("ascii", "ignore")
+
+        def _load_text(context, use_certifi=True):
+            if use_certifi and _h.certifi:
+                try:
+                    return context.load_verify_locations(cadata=_pem)
+                except Exception:
+                    pass
+            return _load_file(context, use_certifi)
+
+        _load_text.vh_fast = True
+        _h.ssl_load_certs = _load_text
+except Exception:
+    pass
+'''
+
+SPARE_SCRIPT = r"""
+import json, os, sys
+import yt_dlp
+try:
+    from yt_dlp.extractor import gen_extractor_classes
+    for ie in gen_extractor_classes():  # compile each site's link pattern now
+        ie.suitable("https://example.com/video.mp4")
+except Exception:
+    pass
+""" + FAST_CERTS + r"""
+line = sys.stdin.readline()
+if line.strip():
+    job = json.loads(line)
+    if job.get("env"):
+        import tempfile
+        os.environ.update(job["env"])
+        tempfile.tempdir = None  # use the job's TEMP from here on
+    sys.argv = [os.path.join(os.path.dirname(yt_dlp.__file__), "__main__.py")] + job["args"]
+    yt_dlp.main()
+"""
+
+_spare_lock = threading.Lock()
+_spare: subprocess.Popen | None = None
+_spares_on = True  # off while yt-dlp is updated and once the helper is exiting
+
+
+def start_spare():
+    """Start a spare yt-dlp process, unless one is waiting already."""
+    global _spare
+    if not CONFIG.get("spare_ytdlp", True):
+        return
+    with _spare_lock:
+        if not _spares_on or (_spare and _spare.poll() is None):
+            return
+        if _spare:
+            forget(_spare)
+        try:
+            _spare = spawn([PYTHON, "-c", SPARE_SCRIPT], stdin=subprocess.PIPE, name="spare yt-dlp")
+        except Exception:
+            _spare = None
+            log.exception("could not start a spare yt-dlp")
+
+
+def start_spare_soon():
+    threading.Thread(target=start_spare, name="spare", daemon=True).start()
+
+
+def allow_spares(on: bool):
+    """Off: stop the waiting spare and start no new ones (yt-dlp update, exit). On: start one."""
+    global _spare, _spares_on
+    with _spare_lock:
+        _spares_on = on
+        proc = None if on else _spare
+        if proc:
+            _spare = None
+    if proc:
+        kill_tree(proc)
+        forget(proc)
+    if on:
+        start_spare_soon()
+
+
+def _feed(stdin, data: str):
+    try:
+        stdin.write(data)
+        stdin.close()
+    except (OSError, ValueError):
+        pass  # the process is gone; its exit code reports the failure
+
+
+def spawn_ytdlp(args: list[str], env: dict | None = None) -> subprocess.Popen:
+    """Start yt-dlp (args: [PYTHON, "-m", "yt_dlp", ...]), in the spare process when one is
+    waiting. Either way the next spare starts. env: extra environment variables (e.g. the
+    job's TEMP); the spare sets them itself before yt-dlp runs."""
+    global _spare
+    proc = None
+    if args[:3] == [PYTHON, "-m", "yt_dlp"]:
+        with _spare_lock:
+            proc, _spare = _spare, None
+    if proc and proc.poll() is None:
+        log.info("spawn yt-dlp (spare)")
+        stdin, proc.stdin = proc.stdin, None  # like stdin=DEVNULL from here on
+        # From a thread: a write must never wait on a child nobody is reading yet.
+        line = json.dumps({"args": args[3:], "env": env or {}}) + "\n"
+        threading.Thread(target=_feed, args=(stdin, line), daemon=True).start()
+    else:
+        if proc:
+            forget(proc)  # it quit on its own
+        proc = spawn(args, env=dict(CHILD_ENV, **env) if env else None)
+    start_spare_soon()
+    return proc
+
 
 SUBTITLE_EXTS = {"vtt", "srt", "ass", "ssa", "ttml", "srv1", "srv2", "srv3", "json3", "lrc", "dfxp", "sbv"}
 
@@ -817,23 +950,163 @@ def _num(s):
         return None
 
 
+def _secs(x: float) -> str:
+    """90.0 -> '90', 90.25 -> '90.25' (seconds for yt-dlp's --download-sections)."""
+    return f"{x:.3f}".rstrip("0").rstrip(".")
+
+
+# --------------------------------------------------------------------------
+# Job folders (pause / resume)
+# --------------------------------------------------------------------------
+# Every job has a fixed folder in %TEMP% named after its job id (never the title), so a paused or
+# interrupted download can continue: yt-dlp picks up its .part and .ytdl files, and aria2c its
+# .aria2 control file, when it runs again with the same folder and file name. The folder holds a
+# small state file. When the download folder is on another local drive, the partial files go to a
+# hidden ".videohelper" folder inside the download folder instead, so finishing is a quick move
+# rather than a copy across drives (the browser's cookies always stay in %TEMP%).
+
+JOB_STATE = ".vh_job.json"
+PARTIAL_DIR = ".videohelper"
+KEEP_DAYS = 7  # paused or interrupted downloads; other job folders go after a day
+
+
+def job_dir_name(job_id) -> str:
+    return "vh_job_" + hashlib.sha1(str(job_id).encode("utf-8")).hexdigest()[:10]
+
+
+def job_temp_dir(job_id) -> Path:
+    return Path(tempfile.gettempdir()) / job_dir_name(job_id)
+
+
+def read_job_state(folder: Path) -> dict | None:
+    try:
+        data = json.loads((folder / JOB_STATE).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_job_state(folder: Path, state: dict):
+    tmp = folder / (JOB_STATE + ".tmp")
+    tmp.write_text(json.dumps(state), encoding="utf-8")
+    os.replace(tmp, folder / JOB_STATE)
+
+
+def spec_out_dir(spec: dict) -> Path:
+    if spec.get("save_path"):
+        return Path(spec["save_path"]).parent
+    return Path(spec.get("output_dir") or default_download_dir())
+
+
+def partial_dir_for(out_dir: Path, job_id) -> Path | None:
+    """Folder for the partial files inside the download folder when that folder is on another
+    local drive than %TEMP%. None: keep them in %TEMP% (same drive, network or removable drive)."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        if os.stat(out_dir).st_dev == os.stat(tempfile.gettempdir()).st_dev:
+            return None
+        root = ctypes.create_unicode_buffer(300)
+        if not ctypes.windll.kernel32.GetVolumePathNameW(str(out_dir), root, 300):
+            return None
+        if ctypes.windll.kernel32.GetDriveTypeW(root.value) != 3:  # DRIVE_FIXED
+            return None
+    except OSError:
+        return None
+    return out_dir / PARTIAL_DIR / job_dir_name(job_id)
+
+
+def _rmdir_if_empty(folder: Path):
+    try:
+        folder.rmdir()
+    except OSError:
+        pass
+
+
+def drop_cookie_files(folder: Path):
+    """The browser's cookies (cookies.txt) and yt-dlp's copies of them (tmp*.cookies)."""
+    for p in [folder / "cookies.txt", *folder.glob("*.cookies")]:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def remove_job_folder(folder: Path):
+    """Delete a job folder in %TEMP% and the partial files it points to."""
+    state = read_job_state(folder) or {}
+    data = Path(state["data_dir"]) if state.get("data_dir") else None
+    # Only a folder this helper made: <download folder>\.videohelper\<same name>.
+    if data and data.name == folder.name and data.parent.name == PARTIAL_DIR:
+        shutil.rmtree(data, ignore_errors=True)
+        _rmdir_if_empty(data.parent)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def remove_job_dirs(job_id, out_dir: Path | None = None):
+    remove_job_folder(job_temp_dir(job_id))
+    parent = out_dir / PARTIAL_DIR if out_dir else None
+    if parent and parent.is_dir():
+        shutil.rmtree(parent / job_dir_name(job_id), ignore_errors=True)
+        # Also folders whose job folder in %TEMP% was emptied by Windows (Storage Sense).
+        cutoff = time.time() - KEEP_DAYS * 86400
+        for d in parent.glob("vh_job_*"):
+            try:
+                if not (Path(tempfile.gettempdir()) / d.name).exists() and d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d, ignore_errors=True)
+            except OSError:
+                pass
+        _rmdir_if_empty(parent)
+
+
+def fix_fragment_state(folder: Path):
+    """A stream download stopped right after adding a piece to its .part file but before noting
+    it in the .ytdl file would add that piece twice when it continues. If the next piece is
+    already at the end of the .part file, note it as done."""
+    for ytdl in folder.glob("*.ytdl"):
+        try:
+            data = json.loads(ytdl.read_text(encoding="utf-8"))
+            current = data["downloader"]["current_fragment"]
+            part = ytdl.with_suffix(".part")
+            piece = Path(f"{part}-Frag{int(current['index']) + 1}")
+            size = piece.stat().st_size
+            if not 0 < size <= part.stat().st_size:
+                continue
+            with open(part, "rb") as f:
+                f.seek(-size, os.SEEK_END)
+                if f.read(size) != piece.read_bytes():
+                    continue
+            current["index"] = int(current["index"]) + 1
+            ytdl.write_text(json.dumps(data), encoding="utf-8")
+            piece.unlink()
+            log.info("fixed the state of a stopped stream download")
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+
+
 # --------------------------------------------------------------------------
 # Jobs
 # --------------------------------------------------------------------------
 
 
 class Job:
+    resumable = False  # Pause keeps the partial files (YtdlpJob)
+
     def __init__(self, spec: dict):
         self.spec = spec
         self.id = str(spec.get("job_id") or f"j_{int(time.time() * 1000)}")
         self.proc: subprocess.Popen | None = None
         self.cancelled = threading.Event()
+        self.paused = threading.Event()  # stop, but keep the partial files to continue later
         self.stop_requested = threading.Event()  # graceful stop (live)
         self.started = time.time()
         self.last_emit = 0.0
         self.last_phase = None
+        self.last_progress: dict = {}
         self.stderr_tail: list[str] = []
-        self.workdir: Path | None = None  # per-job temp dir, created when the job starts running
+        self.workdir: Path | None = None  # per-job folder in %TEMP%, made when the job starts running
+        self.datadir: Path | None = None  # where yt-dlp keeps the partial files (workdir or the download drive)
+        self.keep_dir = False  # keep the job folder after this run (paused, or failed with data for Retry)
         self.base_stem: str | None = None
         self._existing_ext = ""
         self.out_dir: Path | None = None
@@ -850,22 +1123,69 @@ class Job:
         self.cancelled.set()
         kill_tree(self.proc)
 
+    def pause(self):
+        if not self.resumable:
+            raise RuntimeError("This download can't be paused.")
+        self.paused.set()
+        kill_tree(self.proc)
+
     def _run_safe(self):
+        UPDATE_GATE.enter()  # waits while yt-dlp is being updated
         try:
-            self.workdir = Path(tempfile.mkdtemp(prefix="vh_job_"))
+            self.workdir = self._open_workdir()
             self.run()
         except Exception as e:  # noqa: BLE001
             log.exception("job %s crashed", self.id)
             if self.cancelled.is_set():
                 self._cleanup_partial()
                 event("job_cancelled", job_id=self.id)
+            elif self.paused.is_set() and self.datadir:
+                self._paused()
             else:
                 self._cleanup_partial()
                 event("job_failed", job_id=self.id, error=str(e)[:300] or "Internal error", log_tail="\n".join(self.stderr_tail[-40:]))
         finally:
-            if self.workdir:
-                shutil.rmtree(self.workdir, ignore_errors=True)
+            self._close_workdir()
             JOBS.remove(self.id)
+            UPDATE_GATE.leave()
+
+    def _open_workdir(self) -> Path:
+        """The job's folder in %TEMP%. Resume keeps what is in it; anything else starts empty."""
+        folder = job_temp_dir(self.id)
+        if not (self.resumable and self.spec.get("resume") and read_job_state(folder)):
+            remove_job_dirs(self.id)  # left over from an earlier job with this id
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def _close_workdir(self):
+        if not self.workdir:
+            return
+        if self.keep_dir:
+            drop_cookie_files(self.workdir)  # Resume brings fresh cookies
+        else:
+            remove_job_dirs(self.id, self.out_dir)
+
+    def _paused(self):
+        """Keep the partial files and tell the browser how much is done."""
+        self.keep_dir = True
+        try:
+            self._save_state()
+        except OSError:
+            log.warning("job %s: could not save its state; Resume will start over", self.id)
+        p = self.last_progress
+        log.info("job %s paused", self.id)
+        event("job_paused", job_id=self.id, downloaded=p.get("downloaded"), total=p.get("total"),
+              percent=p.get("percent"))
+
+    def _save_state(self, keep_days: int | None = None):
+        if keep_days is None:
+            keep_days = 1 if self.spec.get("private") else KEEP_DAYS
+        write_job_state(self.workdir, {
+            "stem": self.stem,
+            "aria2c": bool(getattr(self, "use_aria2c", False)),
+            "data_dir": str(self.datadir) if self.datadir and self.datadir != self.workdir else None,
+            "keep_days": keep_days,
+        })
 
     def run(self):
         raise NotImplementedError
@@ -875,6 +1195,12 @@ class Job:
     def progress(self, phase, downloaded=None, total=None, speed=None, eta=None, percent=None,
                  fragment_index=None, fragment_count=None, force=False, **extra):
         now = time.time()
+        if phase == "downloading" and (downloaded or percent):
+            if percent is None and downloaded is not None and total:
+                percent = max(0.0, min(100.0, downloaded * 100.0 / total))
+            self.last_progress = {"downloaded": int(downloaded) if downloaded else None,
+                                  "total": int(total) if total else None,
+                                  "percent": round(percent, 2) if percent is not None else None}
         if not force and phase == self.last_phase and now - self.last_emit < 0.25:
             return
         self.last_emit = now
@@ -896,14 +1222,10 @@ class Job:
 
     def _prepare_output(self):
         spec = self.spec
-        save_path = spec.get("save_path")
-        if save_path:
-            p = Path(save_path)
-            self.out_dir = p.parent
-            self.stem = safe_basename(p.stem)
+        self.out_dir = spec_out_dir(spec)
+        if spec.get("save_path"):
+            self.stem = safe_basename(Path(spec["save_path"]).stem)
         else:
-            out = spec.get("output_dir") or default_download_dir()
-            self.out_dir = Path(out)
             self.stem = safe_basename(spec.get("filename") or "video")
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.base_stem = self.stem
@@ -971,6 +1293,8 @@ class Job:
                 if status in ("started", "processing") and pp != "MoveFiles":
                     self.progress("processing", force=(self.last_phase != "processing"), postprocessor=pp)
                 continue
+            if self.stderr_hook(line):
+                continue
             self.stderr_tail.append(line)
             if len(self.stderr_tail) > 200:
                 del self.stderr_tail[:100]
@@ -978,6 +1302,10 @@ class Job:
             proc.stderr.close()
         except Exception:
             pass
+
+    def stderr_hook(self, line: str) -> bool:
+        """Subclasses may use a stderr line themselves; True = don't keep it in the error tail."""
+        return False
 
     def _finish(self, path: Path):
         size = path.stat().st_size if path.exists() else 0
@@ -987,6 +1315,7 @@ class Job:
 class YtdlpJob(Job):
     """Regular download (direct file / HLS / DASH / site page) through yt-dlp."""
 
+    resumable = True
     use_cookies = True  # see cookie_attempts()
     info_json = None  # saved page info to download from (see saved_page_info())
     use_aria2c = False  # set in run(): spec asks for it, aria2c is installed, more than 1 connection
@@ -1019,6 +1348,91 @@ class YtdlpJob(Job):
 
     def _aria2c_failed(self) -> bool:
         return self.use_aria2c and any("aria2c exited with code" in ln for ln in self.stderr_tail[-40:])
+
+    # ---- extras: download part, file details, speed limit ------------------
+
+    def section(self):
+        """(start, end, precise) for "Download part", None for the whole video. Raises if invalid."""
+        sec = self.spec.get("section")
+        if not sec:
+            return None
+        try:
+            start, end = float(sec.get("start") or 0), float(sec["end"])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            start = end = math.nan
+        if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
+            raise ValueError("The start and end of the part aren't valid.")
+        return start, end, bool(sec.get("precise"))
+
+    no_cover = False  # set after adding the cover art failed (the download is retried without it)
+
+    def progress(self, phase, *args, **kwargs):
+        # These quick file-details steps run before the download starts: don't show "Processing" then.
+        if phase == "processing" and kwargs.get("postprocessor") in ("MetadataParser", "ThumbnailsConvertor"):
+            return
+        super().progress(phase, *args, **kwargs)
+
+    def _cover_failed(self) -> bool:
+        return (not self.no_cover and bool(self.spec.get("embed_metadata")) and self.output_targets()[0] and any(
+            re.search(r"Postprocessing: (Unable to embed|Supported filetypes for thumbnail)", ln) for ln in self.stderr_tail[-40:]))
+
+    def extras_args(self, audio_only: bool, audio_format: str) -> list[str]:
+        s = self.spec
+        args = []
+        part = self.section()
+        if part:
+            start, end, precise = part
+            # yt-dlp has ffmpeg fetch just this stretch. ffmpeg runs quietly there, so ask it for
+            # its progress line anyway (read in stderr_hook).
+            args += ["--download-sections", f"*{_secs(start)}-{_secs(end)}", "--downloader-args", "ffmpeg:-stats"]
+            if precise:
+                args += ["--force-keyframes-at-cuts"]  # re-encodes: exact cuts, but slower
+        if s.get("embed_metadata"):
+            # Title, artist, date, description and chapters, but not the web address (yt-dlp would
+            # add it as a comment). A part gets no chapters: their times would be off. Neither does
+            # M4A audio: with chapters, yt-dlp can't add the cover art there (without extra packages).
+            cover = audio_only and not self.no_cover
+            chapters = not part and not (cover and audio_format == "m4a")
+            args += ["--embed-metadata", "--no-embed-info-json",
+                     "--parse-metadata", ":(?P<meta_purl>)", "--parse-metadata", ":(?P<meta_comment>)",
+                     "--embed-chapters" if chapters else "--no-embed-chapters"]
+            if cover:
+                args += ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
+        if s.get("rate_limit"):
+            # yt-dlp limits each piece of a stream on its own, so pieces fetched at once would add up:
+            # get one at a time. (aria2c applies the limit to all its connections together.)
+            args += ["--limit-rate", str(s["rate_limit"]), "-N", "1"]
+        return args
+
+    _FF_TIME_RX = re.compile(r"\btime=\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+    _FF_SIZE_RX = re.compile(r"\bL?size=\s*(\d+(?:\.\d+)?)\s*(KiB|kB|MiB|MB|GiB|GB|B)\b")
+    _FF_SPEED_RX = re.compile(r"\bspeed=\s*(\d+(?:\.\d+)?)x")
+    _FF_UNITS = {"B": 1, "KiB": 1024, "kB": 1024, "MiB": 1024 ** 2, "MB": 1024 ** 2, "GiB": 1024 ** 3, "GB": 1024 ** 3}
+    _ff_proc = None
+    _ff_started = 0.0
+
+    def stderr_hook(self, line: str) -> bool:
+        """ffmpeg's progress lines while it fetches a part (yt-dlp itself reports only the end)."""
+        if not self.spec.get("section") or not re.match(r"\s*(?:frame|L?size)=", line):
+            return False
+        now = time.time()
+        if self._ff_proc is not self.proc:  # new attempt
+            self._ff_proc, self._ff_started = self.proc, now
+        start, end, _ = self.section()
+        m = self._FF_TIME_RX.search(line)
+        if not m:
+            return True
+        done = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+        m = self._FF_SIZE_RX.search(line)
+        size = float(m[1]) * self._FF_UNITS[m[2]] if m else None
+        m = self._FF_SPEED_RX.search(line)
+        rate = float(m[1]) if m else None
+        elapsed = now - self._ff_started
+        self.progress("downloading", size, None,
+                      size / elapsed if size and elapsed >= 1 else None,
+                      round(max(0.0, (end - start - done) / rate), 1) if rate else None,
+                      min(99.9, 100.0 * done / (end - start)))
+        return True
 
     def build_args(self, fmt_override: str | None = None) -> list[str]:
         s = self.spec
@@ -1069,10 +1483,10 @@ class YtdlpJob(Job):
         if self.use_aria2c:
             # Single files over http(s): aria2c fetches 1 MB chunks over several connections at once.
             # Streams (m3u8/dash) keep yt-dlp's own downloader, which already uses -N above.
+            # --auto-save-interval: note progress every second (not 10), so Pause loses little.
             args += ["--downloader", f"http:{ARIA2C}",
-                     "--downloader-args", f"aria2c:-x{conns} -s{conns} -k1M --max-tries=5 --retry-wait=1"]
-        if s.get("rate_limit"):
-            args += ["--limit-rate", str(s["rate_limit"])]
+                     "--downloader-args", f"aria2c:-x{conns} -s{conns} -k1M --max-tries=5 --retry-wait=1 --auto-save-interval=1"]
+        args += self.extras_args(audio_only, audio_format)  # download part, file details, speed limit (after -N)
 
         cookie_file = write_cookie_file(s.get("cookies"), self.workdir) if self.use_cookies else None
         headers = dict(s.get("headers") or {})
@@ -1084,7 +1498,7 @@ class YtdlpJob(Job):
         # -P is ignored when -o is absolute, so keep -o relative. Intermediate files
         # (fragments, .part, unmerged formats) live in the per-job temp dir.
         out_tmpl = self.stem.replace("%", "%%") + ".%(ext)s"
-        args += ["-P", f"home:{self.out_dir}", "-P", f"temp:{self.workdir}", "-o", out_tmpl]
+        args += ["-P", f"home:{self.out_dir}", "-P", f"temp:{self.datadir or self.workdir}", "-o", out_tmpl]
         if self.info_json:
             args += ["--load-info-json", str(self.info_json)]  # skip analysing the page again
         else:
@@ -1115,13 +1529,23 @@ class YtdlpJob(Job):
         # downloader gets full speed there.
         self.use_aria2c = bool(ARIA2C and s.get("use_aria2c") and not s.get("live") and self.connections() > 1
                                and not YOUTUBE_RX.search(s.get("url") or ""))
+        self._open_partials()
         result = self._attempt(None)
         if result == "failed" and self._aria2c_failed() and not self.cancelled.is_set():
             # Some servers refuse several connections or ranged requests: use yt-dlp's own downloader.
             log.info("job %s: aria2c failed, retrying with the built-in downloader", self.id)
             self._cleanup_partial()
+            self._drop_http_partials()
             self.stderr_tail = []
             self.use_aria2c = False
+            self._save_state()
+            result = self._attempt(None)
+        if result == "failed" and self._cover_failed() and not self.cancelled.is_set():
+            # Never lose a download over its cover art.
+            log.info("job %s: couldn't add the cover art, retrying without it", self.id)
+            self._cleanup_partial()
+            self.stderr_tail = []
+            self.no_cover = True
             result = self._attempt(None)
         if result == "failed" and self.info_json and not self.cancelled.is_set():
             # Saved links may have expired: analyse the page again.
@@ -1141,6 +1565,7 @@ class YtdlpJob(Job):
             exts = self.expected_exts() | {self._existing_ext}
             self.stem = unique_stem(self.out_dir, self.base_stem, exts)
             log.info("job %s: output existed, retrying with a new name", self.id)
+            self._save_state()
             result = self._attempt(None)
             if result == "exists":
                 result = "failed"
@@ -1153,20 +1578,105 @@ class YtdlpJob(Job):
                 self._cleanup_partial()
                 self.stderr_tail = []
                 result = self._attempt(retry)
-        if result == "cancelled":
+        if result == "paused":
+            self._paused()
+        elif result == "cancelled":
             self._cleanup_partial()
             event("job_cancelled", job_id=self.id)
         elif result == "failed":
             self._cleanup_partial()
+            keep = self._keep_for_retry()
+            if keep:
+                self.keep_dir = True
+                self._save_state(keep_days=1)
+                log.info("job %s: kept the partial files for Retry", self.id)
             event("job_failed", job_id=self.id, error=humanize_error(self.stderr_tail),
-                  log_tail="\n".join(self.stderr_tail[-40:]))
+                  log_tail="\n".join(self.stderr_tail[-40:]), resumable=keep)
+
+    # ---- pause / resume ------------------------------------------------
+
+    def _open_partials(self):
+        """Choose the folder for the partial files. Resume continues the earlier run: same folder,
+        same file name (renamed if that name was taken meanwhile) and same downloader."""
+        state = read_job_state(self.workdir) if self.spec.get("resume") else None
+        data = Path(state["data_dir"]) if state and state.get("data_dir") else None
+        if state and data and not data.is_dir():
+            state = None  # the partial files are gone: start over
+        if not state:
+            self.datadir = self.workdir
+            other_drive = partial_dir_for(self.out_dir, self.id)
+            if other_drive:
+                try:
+                    shutil.rmtree(other_drive, ignore_errors=True)  # left over from an earlier job with this id
+                    other_drive.mkdir(parents=True, exist_ok=True)
+                    if IS_WINDOWS:
+                        ctypes.windll.kernel32.SetFileAttributesW(str(other_drive.parent), 0x2)  # hidden
+                    self.datadir = other_drive
+                except OSError:
+                    log.warning("job %s: can't keep partial files on the download drive", self.id)
+            self._save_state()
+            return
+        self.datadir = data or self.workdir
+        old = safe_basename(state.get("stem") or "")
+        if state.get("stem") and old != self.stem:
+            try:
+                taken = stem_taken(old, {n.lower() for n in os.listdir(self.out_dir)}, self.expected_exts())
+            except OSError:
+                taken = True
+            if taken:
+                self._rename_partials(old, self.stem)
+            else:
+                self.stem = old
+        # aria2c continues from its .aria2 file, yt-dlp's downloader from the end of the .part file.
+        self.use_aria2c = bool(state.get("aria2c") and ARIA2C)
+        if state.get("aria2c") and not ARIA2C:
+            self._drop_http_partials()
+        fix_fragment_state(self.datadir)
+        log.info("job %s: continuing a paused download", self.id)
+        self._save_state()
+
+    def _rename_partials(self, old: str, new: str):
+        for p in self.datadir.iterdir():
+            if p.name.startswith(old + "."):
+                try:
+                    p.rename(p.with_name(new + p.name[len(old):]))
+                except OSError:
+                    log.warning("job %s: could not rename a partial file", self.id)
+
+    def _drop_http_partials(self):
+        """aria2c fills its .part file piece by piece, out of order: yt-dlp's own downloader
+        can't continue it. Stream downloads (with a .ytdl file) are kept."""
+        for p in self.datadir.iterdir():
+            n = p.name
+            if n.endswith(".aria2") or (n.endswith(".part") and not p.with_name(n[:-5] + ".ytdl").exists()):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+    def _keep_for_retry(self) -> bool:
+        """After a failure while downloading (network error, expired link…) keep what was downloaded
+        so Retry continues it. Not after a failed merge or conversion, nor in private windows."""
+        if self.spec.get("private") or self.last_phase != "downloading" or not self.datadir:
+            return False
+        try:
+            return any(p.is_file() and not p.name.startswith(".") and p.name != "cookies.txt" and p.suffix != ".cookies"
+                       and p.stat().st_size > 0 for p in self.datadir.iterdir())
+        except OSError:
+            return False
 
     def _attempt(self, fmt_override) -> str:
-        """Run yt-dlp once. Emits job_finished itself; returns 'finished' | 'failed' | 'cancelled'."""
+        """Run yt-dlp once. Emits job_finished itself; returns 'finished' | 'failed' | 'cancelled' | 'paused'."""
         args = self.build_args(fmt_override)
         if self.cancelled.is_set():
             return "cancelled"
-        self.proc = proc = spawn(args)
+        if self.paused.is_set():
+            return "paused"
+        # yt-dlp's own temp files (e.g. the cookies it hands to aria2c) go in the job folder,
+        # so they go away with it even when yt-dlp is stopped.
+        self.proc = proc = spawn_ytdlp(args, env={"TEMP": str(self.workdir), "TMP": str(self.workdir)})
+        if self.cancelled.is_set() or self.paused.is_set():
+            kill_tree(proc)  # stopped while it was starting
         t_err = threading.Thread(target=self._collect_stderr, args=(proc,), daemon=True)
         t_err.start()
 
@@ -1258,7 +1768,8 @@ class YtdlpJob(Job):
 
         if self.cancelled.is_set():
             return "cancelled"
-        if proc.returncode == 0 and final_path and Path(final_path).exists():
+        # Paused just as it finished: the file is already in place.
+        if (proc.returncode == 0 or self.paused.is_set()) and final_path and Path(final_path).exists():
             if Path(final_path).name in self.before:
                 # yt-dlp skipped because that exact file already existed; never report or overwrite it.
                 self._existing_ext = Path(final_path).suffix.lower().lstrip(".")
@@ -1273,6 +1784,8 @@ class YtdlpJob(Job):
             if cands:
                 self._finish(max(cands, key=lambda p: p.stat().st_size))
                 return "finished"
+        if self.paused.is_set():
+            return "paused"
         return "failed"
 
 
@@ -1544,11 +2057,15 @@ class JobRegistry:
             return self.jobs.get(job_id)
 
     def shutdown(self):
+        """Browser closed: stop every job. Downloads keep their partial files and come back as
+        Interrupted (except from private windows); the rest are cancelled."""
         with self.lock:
             jobs = list(self.jobs.values())
         for j in jobs:
             try:
-                if isinstance(j, LiveJob):
+                if j.resumable and not j.spec.get("private"):
+                    j.pause()
+                elif isinstance(j, LiveJob):
                     j.hard_cancel()
                 else:
                     j.cancel()
@@ -1613,6 +2130,7 @@ def cmd_hello(_):
     if not ARIA2C:  # installed since the helper started? ("Check again" in Settings)
         ARIA2C = find_aria2c()
         _version_cache.pop("aria2c", None)
+    start_spare_soon()  # the browser is here, so a download may follow
     ytv, ffv = tool_versions()
     return {
         "host_version": HOST_VERSION,
@@ -1626,6 +2144,7 @@ def cmd_hello(_):
         "js_runtime": JS_RUNTIME,
         "aria2c_version": aria2c_version(),
         "log_path": str(LOG_DIR / "host.log"),
+        "ytdlp_update": ytdlp_update_status(),
     }
 
 
@@ -1658,6 +2177,7 @@ def cmd_probe(msg):
         except Exception:
             log.exception("saved page info unreadable; analysing again")
     workdir = Path(tempfile.mkdtemp(prefix="vh_probe_"))
+    UPDATE_GATE.enter()  # waits while yt-dlp is being updated
     try:
         attempts = cookie_attempts(url, bool(msg.get("cookies") or msg.get("cookie_header")))
         for i, use in enumerate(attempts):
@@ -1672,6 +2192,7 @@ def cmd_probe(msg):
                 continue
             raise RuntimeError(humanize_error(lines))
     finally:
+        UPDATE_GATE.leave()
         shutil.rmtree(workdir, ignore_errors=True)
     save_page_info([url, info.get("webpage_url")], info)
     return summarize_info(info)
@@ -1732,12 +2253,167 @@ def summarize_info(info: dict) -> dict:
     }
 
 
+# --------------------------------------------------------------------------
+# Playlists: a quick list of their videos, for batch downloads
+# --------------------------------------------------------------------------
+
+PLAYLIST_MAX = 300  # videos listed per playlist; the panel says when there are more
+# Titles YouTube gives to removed videos that stay in a playlist.
+_GONE_TITLES = {"[private video]", "[deleted video]", "[unavailable video]"}
+# Entries that are lists themselves (e.g. the playlists of a channel), not videos.
+_LIST_IE_RX = re.compile(r"(Tab|Playlist|Channel|User|Album|Sets?|Showcase|Collection|Series|Season)$")
+
+
+def list_once(url: str, spec: dict, workdir: Path, use_cookies: bool, limit: int, timeout: int):
+    """One quick listing (yt-dlp --flat-playlist: the videos themselves are not analysed).
+    A link to a single video is analysed in full, like probe. Returns (info | None, message lines)."""
+    base = ytdlp_base_args(url)
+    # --yes-playlist overrides the base --no-playlist; one entry over the limit shows there are more.
+    flags = ["--yes-playlist", "--flat-playlist", "--playlist-end", str(limit + 1)]
+    request = ytdlp_request_args(spec, workdir, use_cookies)
+    mod = inproc_ytdlp()
+    if mod:
+        return _extract_inprocess(mod, base[3:] + flags + request, url, timeout)
+    code, out, err = run_capture(base + ["-J", "--no-warnings"] + flags + request + ["--", url], timeout=timeout)
+    if code == 0 and out.strip():
+        return json.loads(out), []
+    return None, err.splitlines()
+
+
+def _pick_thumbnail(item: dict) -> str | None:
+    """A thumbnail about 320 px wide (flat entries list several sizes)."""
+    thumbs = [t for t in (item.get("thumbnails") or [])
+              if isinstance(t, dict) and str(t.get("url") or "").startswith("http")]
+    if not thumbs:
+        t = item.get("thumbnail")
+        return t if isinstance(t, str) and t.startswith("http") else None
+    wide = sorted((t for t in thumbs if (t.get("width") or 0) >= 300), key=lambda t: t.get("width") or 0)
+    return (wide[0] if wide else thumbs[-1])["url"]
+
+
+def _entry_url(e: dict) -> str | None:
+    if e.get("_type") in ("url", "url_transparent"):
+        u = e.get("url")
+    else:  # a whole video inside the list (several videos on one page)
+        u = e.get("url") or e.get("webpage_url")
+    return u if isinstance(u, str) and re.match(r"https?://", u, re.I) else None
+
+
+def playlist_entries(info: dict, limit: int):
+    """Videos of a flat playlist, at most limit + 1. Nested lists (a channel's Videos and Shorts
+    tabs) are flattened. Returns (entries, removed videos skipped, sub-playlists skipped)."""
+    out, seen = [], set()
+    skipped = {"gone": 0, "lists": 0}
+
+    def walk(entries):
+        for e in entries or []:
+            if len(out) > limit:
+                return
+            if not isinstance(e, dict):
+                continue
+            if e.get("_type") in ("playlist", "multi_video"):
+                walk(e.get("entries"))
+                continue
+            if _LIST_IE_RX.search(str(e.get("ie_key") or "")):
+                skipped["lists"] += 1
+                continue
+            title = str(e.get("title") or "").strip()
+            if title.lower() in _GONE_TITLES:
+                skipped["gone"] += 1
+                continue
+            url = _entry_url(e)
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            duration = _num(e.get("duration"))
+            out.append({
+                "index": len(out) + 1,
+                "id": str(e.get("id") or ""),
+                "url": url,
+                "title": title or str(e.get("id") or f"Video {len(out) + 1}"),
+                "duration": int(duration) if duration else None,
+                "thumbnail": _pick_thumbnail(e),
+            })
+
+    walk(info.get("entries"))
+    return out, skipped["gone"], skipped["lists"]
+
+
+def cmd_probe_playlist(msg):
+    """Lists the videos of a playlist quickly (at most PLAYLIST_MAX, without analysing each one).
+    A link to one video gets the same answer as probe, with is_playlist false, so a pasted link
+    needs only one call."""
+    url = msg.get("url")
+    if not url:
+        raise ValueError("No URL given")
+    try:
+        limit = max(1, min(PLAYLIST_MAX, int(msg.get("max_entries") or PLAYLIST_MAX)))
+    except (TypeError, ValueError):
+        limit = PLAYLIST_MAX
+    saved = None if msg.get("refresh") else saved_page_info(url)
+    if saved:  # a single video analysed a moment ago
+        try:
+            return dict(summarize_info(json.loads(saved.read_text(encoding="utf-8"))), is_playlist=False)
+        except Exception:
+            log.exception("saved page info unreadable; analysing again")
+    workdir = Path(tempfile.mkdtemp(prefix="vh_probe_"))
+    try:
+        attempts = cookie_attempts(url, bool(msg.get("cookies") or msg.get("cookie_header")))
+        for i, use in enumerate(attempts):
+            try:
+                info, lines = list_once(url, msg, workdir, use, limit, 120)
+            except TimeoutError:
+                raise RuntimeError("Listing the videos took too long (120 s).")
+            if info:
+                break
+            # A private playlist looks like a missing one until the browser's cookies are sent.
+            gone = re.search(r"does not exist|private|unavailable", "\n".join(lines[-5:]), re.I)
+            if i + 1 < len(attempts) and (needs_login(lines) or gone):
+                log.info("login needed, retrying with the browser's cookies")
+                continue
+            raise RuntimeError(humanize_error(lines))
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    if info.get("_type") != "playlist":  # one video (several videos of one post count as one, like probe)
+        save_page_info([url, info.get("webpage_url")], info)
+        return dict(summarize_info(info), is_playlist=False)
+    entries, gone, lists = playlist_entries(info, limit)
+    if not entries:
+        if lists:
+            raise RuntimeError("This page lists playlists, not videos. Open one of them and try again.")
+        raise RuntimeError("This playlist has no videos that can be downloaded.")
+    truncated = len(entries) > limit
+    entries = entries[:limit]
+    total = info.get("playlist_count")
+    log.info("playlist listed: %d video(s)%s%s", len(entries), ", more not listed" if truncated else "",
+             f", {gone} unavailable skipped" if gone else "")
+    return {
+        "is_playlist": True,
+        "id": info.get("id"),
+        "title": info.get("title") or info.get("playlist_title") or "",
+        "uploader": info.get("uploader") or info.get("channel") or "",
+        "webpage_url": info.get("webpage_url") or url,
+        "extractor": info.get("extractor_key") or info.get("extractor"),
+        "thumbnail": _pick_thumbnail(info) or entries[0].get("thumbnail"),
+        "entries": entries,
+        "count": len(entries),
+        "total": total if isinstance(total, int) and total >= len(entries) else None,
+        "truncated": truncated,
+        "unavailable": gone,
+    }
+
+
 def cmd_download(msg):
     job_spec = msg.get("job") if isinstance(msg.get("job"), dict) else msg
     job_spec = {k: v for k, v in job_spec.items() if k not in ("id", "cmd")}
     kind = job_spec.get("kind") or "ytdlp"
     job_cls = LiveJob if kind == "live" else YtdlpJob
     job = job_cls(job_spec)
+    if isinstance(job, YtdlpJob):
+        job.section()  # "Download part": refuse invalid times right away
+    old = JOBS.get(job.id)
+    if old:  # Resume right after Pause or Retry: let the earlier run finish tidying up
+        old.thread.join(timeout=15)
     JOBS.add(job)
     return {"job_id": job.id}
 
@@ -1753,6 +2429,31 @@ def cmd_cancel(msg):
     job = JOBS.get(str(msg.get("job_id")))
     if job:
         job.cancel()
+    return {}
+
+
+def cmd_pause(msg):
+    """Stop a download but keep its partial files; a download with the same job_id and
+    resume=true continues it. Answers running=false when the job isn't running here."""
+    job = JOBS.get(str(msg.get("job_id")))
+    if not job:
+        return {"running": False}
+    job.pause()
+    return {"running": True}
+
+
+def cmd_discard(msg):
+    """Delete the partial files of a paused, interrupted or failed download (Stop / Remove).
+    Needs the job's output_dir or save_path to find files kept on another drive."""
+    job_id = str(msg.get("job_id") or "")
+    if not job_id:
+        raise ValueError("No job_id given")
+    job = JOBS.get(job_id)
+    if job:
+        job.cancel()
+        job.thread.join(timeout=15)
+    remove_job_dirs(job_id, spec_out_dir(msg))
+    log.info("job %s: partial files deleted", job_id)
     return {}
 
 
@@ -1900,7 +2601,8 @@ def cmd_preview(msg):
     kind = msg.get("kind") or "image"
     headers = msg.get("headers")
     hdr = ffmpeg_header_args(headers, msg.get("cookie_header"), msg.get("cookies"))
-    src = _resolve_preview_input(url, headers, msg.get("cookies"), msg.get("cookie_header"))[0]
+    with UPDATE_GATE.use():  # waits while yt-dlp is being updated
+        src = _resolve_preview_input(url, headers, msg.get("cookies"), msg.get("cookie_header"))[0]
     duration = _num(msg.get("duration"))
     seek = max(0.0, duration * 0.1) if duration else 3.0
     if kind == "video" and duration:
@@ -1935,13 +2637,141 @@ def cmd_preview(msg):
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-def cmd_update_ytdlp(_):
+# --------------------------------------------------------------------------
+# yt-dlp updates (Settings → Local helper: Update yt-dlp, Keep yt-dlp up to date)
+# --------------------------------------------------------------------------
+
+
+class _UpdateGate:
+    """pip must not replace yt-dlp's files while something runs it (a half-replaced package breaks
+    downloads). Downloads, page analyses and previews hold the gate; an update starts only when
+    nothing does, and new ones wait until it's done."""
+
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.users = 0
+        self.updating = False
+
+    def enter(self):
+        with self.cv:
+            self.cv.wait_for(lambda: not self.updating)
+            self.users += 1
+
+    def leave(self):
+        with self.cv:
+            self.users -= 1
+            self.cv.notify_all()
+
+    @contextlib.contextmanager
+    def use(self):
+        self.enter()
+        try:
+            yield
+        finally:
+            self.leave()
+
+    def begin(self, wait: float) -> bool:
+        with self.cv:
+            if not self.cv.wait_for(lambda: not self.updating and not self.users, timeout=wait):
+                return False
+            self.updating = True
+            return True
+
+    def end(self):
+        with self.cv:
+            self.updating = False
+            self.cv.notify_all()
+
+    def wait_done(self, timeout: float):
+        with self.cv:
+            self.cv.wait_for(lambda: not self.updating, timeout=timeout)
+
+
+UPDATE_GATE = _UpdateGate()
+UPDATE_RECORD = LOG_DIR / "ytdlp-update.json"  # when yt-dlp was last checked / updated (no names or URLs)
+UPDATE_EVERY = 24 * 3600  # automatic checks: once a day,
+UPDATE_RETRY = 3600  # or an hour after a failed one
+
+
+def _update_record() -> dict:
+    try:
+        rec = json.loads(UPDATE_RECORD.read_text(encoding="utf-8"))
+        return rec if isinstance(rec, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_update_record(**fields):
+    try:
+        tmp = UPDATE_RECORD.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**_update_record(), **fields}), encoding="utf-8")
+        os.replace(tmp, UPDATE_RECORD)
+    except OSError:
+        log.exception("could not save the update record")
+
+
+def ytdlp_update_status() -> dict:
+    """Times (epoch seconds) of the last check, last real update and last failure, and whether an
+    automatic check is due. Shared by every browser on this PC."""
+    rec = _update_record()
+    checked, failed = _num(rec.get("checked_at")) or 0, _num(rec.get("failed_at")) or 0
+    now = time.time()
+    return {
+        "checked_at": checked or None,
+        "updated_at": _num(rec.get("updated_at")),
+        "failed_at": failed if failed > checked else None,
+        "due": now - checked >= UPDATE_EVERY and now - failed >= UPDATE_RETRY,
+    }
+
+
+def pip_command(*args) -> list[str]:
+    # Tests set VH_TEST_PIP to a harmless stand-in for pip (a JSON list, e.g. [python, fake_pip.py]).
+    test = os.environ.get("VH_TEST_PIP")
+    return (json.loads(test) if test else [PYTHON, "-m", "pip"]) + list(args)
+
+
+def cmd_update_ytdlp(msg):
+    """Update yt-dlp now (Settings button), or the daily background check (auto=True): it first asks
+    pip whether there is a newer version, which changes nothing, and installs it only while no
+    download, analysis or preview is running."""
+    if msg.get("auto"):
+        if not ytdlp_update_status()["due"]:
+            return {"skipped": "recent"}
+        log.info("checking for a newer yt-dlp")
+        code, out, err = run_capture(pip_command("install", "-U", "--dry-run", "--disable-pip-version-check", "yt-dlp"), timeout=300)
+        if code != 0:
+            _save_update_record(failed_at=time.time())
+            raise RuntimeError(f"pip failed: {last_error_line(err or out)}")
+        if not re.search(r"^Would install .*\byt[-_]dlp-\d", out, re.M | re.I):
+            version = tool_versions()[0]
+            _save_update_record(checked_at=time.time(), version=version)
+            log.info("yt-dlp is up to date")
+            return {"version": version, "updated": False}
+        if not UPDATE_GATE.begin(wait=0):
+            log.info("newer yt-dlp found; busy, installing it later")
+            return {"skipped": "busy"}
+    elif JOBS.jobs:
+        raise RuntimeError("Downloads are running. Update yt-dlp when they have finished.")
+    elif not UPDATE_GATE.begin(wait=120):  # e.g. a page analysis or the daily update is running
+        raise RuntimeError("yt-dlp is in use right now. Try again in a moment.")
+    try:
+        return _install_ytdlp()
+    finally:
+        UPDATE_GATE.end()
+
+
+def _install_ytdlp() -> dict:
     global _inproc_state
+    before = tool_versions()[0]
     with _inproc_lock:
         # The copy imported here is now outdated (and would mix old and new files):
         # use child processes until the host restarts.
         _inproc_state = False
-    code, out, err = run_capture([PYTHON, "-m", "pip", "install", "-U", "--disable-pip-version-check", "yt-dlp"], timeout=600)
+    allow_spares(False)  # the spare has the old yt-dlp loaded
+    try:
+        code, out, err = run_capture(pip_command("install", "-U", "--disable-pip-version-check", "yt-dlp"), timeout=600)
+    finally:
+        allow_spares(True)
     _version_cache.pop("ytdlp", None)
     try:
         importlib.invalidate_caches()
@@ -1950,9 +2780,14 @@ def cmd_update_ytdlp(_):
         _version_cache["ytdlp"] = version
     except Exception:
         version = None
+    now = time.time()
     if code != 0:
+        _save_update_record(failed_at=now)
         raise RuntimeError(f"pip failed: {(err or out).strip()[-300:]}")
-    return {"output": (out + err).strip()[-4000:], "version": version}
+    updated = bool(version and before and version != before)
+    _save_update_record(checked_at=now, version=version, **({"updated_at": now} if updated else {}))
+    log.info("yt-dlp %s", "updated" if updated else "is up to date")
+    return {"output": (out + err).strip()[-4000:], "version": version, "updated": updated}
 
 
 def cmd_clear_log(_):
@@ -1985,8 +2820,11 @@ COMMANDS = {
     "clear_log": cmd_clear_log,
     "default_dir": cmd_default_dir,
     "probe": cmd_probe,
+    "probe_playlist": cmd_probe_playlist,
     "download": cmd_download,
     "cancel": cmd_cancel,
+    "pause": cmd_pause,
+    "discard": cmd_discard,
     "open_file": cmd_open_file,
     "reveal": cmd_reveal,
     "delete_file": cmd_delete_file,
@@ -2016,10 +2854,27 @@ def handle(msg: dict):
 
 def clean_stale_temp_dirs(max_age_hours=24):
     """Remove per-job temp dirs left behind by a crash. Only old ones: other host
-    instances (other browsers/profiles) may be using fresh ones right now."""
-    cutoff = time.time() - max_age_hours * 3600
+    instances (other browsers/profiles) may be using fresh ones right now. Paused and
+    interrupted downloads are kept for KEEP_DAYS since they were last used."""
+    now = time.time()
     tmp = Path(tempfile.gettempdir())
-    for pattern in ("vh_job_*", "vh_probe_*", "vh_prev_*"):
+    for d in tmp.glob("vh_job_*"):
+        try:
+            state = read_job_state(d)
+            if state:
+                days = min(30, max(1, int(state.get("keep_days") or 1)))
+                stale = (d / JOB_STATE).stat().st_mtime < now - days * 86400
+            else:
+                stale = d.stat().st_mtime < now - max_age_hours * 3600
+            if d.is_dir() and stale:
+                remove_job_folder(d)
+                log.info("removed a stale temp folder")
+            elif state and (d / JOB_STATE).stat().st_mtime < now - 3600:
+                drop_cookie_files(d)  # kept download whose helper was stopped before tidying up
+        except Exception:
+            pass
+    cutoff = now - max_age_hours * 3600
+    for pattern in ("vh_probe_*", "vh_prev_*"):
         for d in tmp.glob(pattern):
             try:
                 if d.is_dir() and d.stat().st_mtime < cutoff:
@@ -2052,6 +2907,8 @@ def main():
             threading.Thread(target=handle, args=(msg,), name=f"cmd-{msg.get('cmd')}-{msg.get('id')}", daemon=True).start()
     finally:
         log.info("stdin closed; cancelling jobs and exiting")
+        allow_spares(False)
+        UPDATE_GATE.wait_done(timeout=300)  # stopping pip halfway would break yt-dlp
         JOBS.shutdown()
         with _children_lock:
             procs = list(_children)

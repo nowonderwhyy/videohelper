@@ -3,9 +3,10 @@
 
 import { state, restoreState, setReady, readyPromise, addPanelPort, sendState, sendAllPreviews, broadcast, onStateChange, findMedia, getTab, removeNotification } from './bg/state.js';
 import { native } from './bg/native.js';
-import { initDetector, loadSmartnaming, onTabUrlChanged, clearTab, scheduleProbe, queuePreview, isProbeSite } from './bg/detector.js';
-import { initDownloads, startMediaAction, stopJob, retryCompleted, completedAction, clearCompleted, reencodeCompleted, redownloadHistory, pump } from './bg/downloads.js';
+import { initDetector, loadSmartnaming, onTabUrlChanged, clearTab, scheduleProbe, queuePreview, isProbeSite, analyseLink } from './bg/detector.js';
+import { initDownloads, startMediaAction, stopJob, retryCompleted, completedAction, clearCompleted, reencodeCompleted, redownloadHistory, pump, startBatch, startPlaylist, stopBatch, pauseJob, resumeJob, dropPrivateJobs } from './bg/downloads.js';
 import { initMenus, updateBadges, applyDockMode, onCommand, maybeRebuildMenus, scheduleMenuRebuild, forgetBadge } from './bg/menus.js';
+import { initAutoUpdate } from './bg/autoupdate.js';
 import { onSettingsChanged, setSettings, resetSettings, DEFAULT_SETTINGS } from './lib/settings.js';
 import { hostnameOf, baseDomain } from './lib/util.js';
 import { sanitizeFilename } from './lib/smartnaming.js';
@@ -25,6 +26,7 @@ setReady(
 initDetector();
 initDownloads();
 initMenus();
+initAutoUpdate();
 
 // Handy when debugging from the service worker DevTools console.
 globalThis.__vh = { state, native };
@@ -97,6 +99,14 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   });
 });
 
+// Private browsing ended: paused downloads from it can't continue, so they are removed.
+chrome.windows.onRemoved.addListener(() => {
+  readyPromise.then(async () => {
+    const windows = await chrome.windows.getAll();
+    if (!windows.some((w) => w.incognito)) dropPrivateJobs();
+  });
+});
+
 // ---- Panels (popup / sidebar) ----------------------------------------------------
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -149,7 +159,7 @@ async function handlePanelMessage(entry, msg) {
     case 'action': {
       const media = tabMedia(msg.media_hash);
       if (!media) throw new Error('This media is no longer available.');
-      return startMediaAction(media, { action: msg.action, variantIndex: msg.variant, filename: msg.filename });
+      return startMediaAction(media, { action: msg.action, variantIndex: msg.variant, filename: msg.filename, section: msg.section });
     }
     case 'select_variant': {
       const media = tabMedia(msg.media_hash);
@@ -179,6 +189,28 @@ async function handlePanelMessage(entry, msg) {
       }
       return;
     }
+    // Several videos at once: picked in the panel, or a playlist.
+    case 'batch_action':
+      return startBatch(entry.tabId, msg.media_hashes || []);
+    case 'playlist_download':
+      return startPlaylist(entry.tabId, msg.playlist_hash, { quality: msg.quality ?? null, indexes: msg.indexes ?? null });
+    case 'stop_batch':
+      return stopBatch(msg.batch_id);
+    case 'dismiss_playlist': {
+      const pl = getTab(entry.tabId).playlists?.find((p) => p.hash === msg.playlist_hash);
+      if (pl) {
+        pl.dismissed = true;
+        broadcast();
+      }
+      return;
+    }
+    // A link pasted in the panel.
+    case 'analyse_link':
+      return analyseLink(entry.tabId, msg.url);
+    case 'clear_link':
+      getTab(entry.tabId).link = null;
+      broadcast();
+      return;
     case 'set_default_action': {
       const per = { ...(state.settings.default_action_per_hostname || {}) };
       const host = msg.page_url ? baseDomain(hostnameOf(msg.page_url)) : '';
@@ -193,6 +225,10 @@ async function handlePanelMessage(entry, msg) {
     }
     case 'stop':
       return stopJob(msg.job_id);
+    case 'pause':
+      return pauseJob(msg.job_id);
+    case 'resume':
+      return resumeJob(msg.job_id);
     case 'retry':
       return retryCompleted(msg.completed_id);
     case 'completed':
@@ -237,6 +273,7 @@ async function handlePanelMessage(entry, msg) {
       try {
         const res = await native.request('update_ytdlp', {}, 5 * 60_000);
         native.info = null;
+        native.helloPromise = null; // or check() would keep the old answer and leave info empty
         await native.check();
         broadcast();
         return res;

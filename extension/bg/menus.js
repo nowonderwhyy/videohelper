@@ -16,7 +16,7 @@ const BADGE_PROGRESS_COLOR = '#16a34a';
 // While a tab has downloads running, its badge shows their progress (the panel is usually
 // closed by then); otherwise it shows how many media were found.
 function downloadBadge(tabId) {
-  const jobs = [...state.jobs.values()].filter((j) => j.tab_id === tabId);
+  const jobs = [...state.jobs.values()].filter((j) => j.tab_id === tabId && j.status !== 'paused' && j.status !== 'interrupted');
   if (!jobs.length) return null;
   const pcts = jobs.map((j) => j.progress?.percent ?? (j.progress?.total ? (100 * (j.progress.downloaded || 0)) / j.progress.total : null)).filter((p) => p != null);
   if (jobs.some((j) => j.status === 'recording')) return { text: 'REC', title: 'Recording a live stream' };
@@ -27,7 +27,7 @@ function downloadBadge(tabId) {
 
 export function updateBadges() {
   for (const [tabId, tab] of state.tabs) {
-    const count = [...tab.media.values()].filter((m) => !m.dismissed).length;
+    const count = [...tab.media.values()].filter((m) => !m.dismissed).length + (tab.playlists || []).filter((p) => !p.dismissed).length;
     const dl = downloadBadge(tabId);
     const text = dl ? dl.text : count ? String(count) : '';
     const sig = `${text}|${count > 0 || !!dl}`;

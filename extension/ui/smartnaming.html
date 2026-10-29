@@ -11,17 +11,17 @@
         --code-font: ui-monospace, 'Cascadia Mono', Consolas, monospace;
         --code-size: 13px;
         --code-line: 20px;
-        --tok-comment: light-dark(hsl(0 0% 50%), hsl(0 0% 55%));
+        --tok-comment: light-dark(#6b6b74, #8f8f99);
         --tok-string: light-dark(hsl(142 72% 29%), hsl(141 70% 65%));
         --tok-number: light-dark(hsl(26 90% 37%), hsl(31 97% 72%));
         --tok-key: light-dark(hsl(201 96% 32%), hsl(199 95% 74%));
         --tok-table: light-dark(hsl(262 60% 45%), hsl(262 80% 78%));
         --tok-placeholder: light-dark(hsl(330 70% 42%), hsl(330 80% 75%));
-        --error-line: light-dark(hsl(0 85% 95%), hsl(0 60% 22%));
+        --error-line: var(--error-soft);
       }
       #toolbar {
-        padding: var(--spacing-medium);
-        gap: var(--spacing-medium);
+        padding: var(--space-4) var(--space-4) var(--space-4) var(--space-5);
+        gap: var(--space-4);
       }
       #status {
         display: inline-flex;
@@ -36,25 +36,29 @@
         width: 8px;
         height: 8px;
         border-radius: 100%;
-        background-color: var(--green-500);
+        background-color: var(--success);
+        box-shadow: 0 0 0 3px var(--success-soft);
         flex-shrink: 0;
       }
+      #status {
+        color: var(--text-2);
+      }
       #status.invalid {
-        color: light-dark(var(--red-600), var(--red-500));
+        color: var(--error);
       }
       #status.invalid::before {
-        background-color: var(--red-500);
+        background-color: var(--error);
+        box-shadow: 0 0 0 3px var(--error-soft);
       }
       #docs {
-        padding: var(--spacing-large);
-        gap: var(--spacing-medium);
-      }
-      #docs h2 {
-        font-size: 1.1rem;
+        gap: var(--space-4);
       }
       #docs h3 {
-        font-size: 1rem;
-        margin-top: var(--spacing-medium);
+        font-size: var(--text-md);
+        margin-top: var(--space-3);
+      }
+      #docs p {
+        color: var(--text-2);
       }
       #docs code,
       #docs pre {
@@ -62,9 +66,10 @@
         font-size: 0.95em;
       }
       #docs pre {
-        background: light-dark(var(--neutral-100), var(--neutral-900));
-        border-radius: var(--spacing-medium);
-        padding: var(--spacing-medium) var(--spacing-large);
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: var(--space-4) var(--space-5);
         overflow-x: auto;
       }
       #docs table {
@@ -73,13 +78,17 @@
       #docs td,
       #docs th {
         text-align: left;
-        padding: 2px var(--spacing-large) 2px 0;
+        padding: 3px var(--space-5) 3px 0;
         vertical-align: top;
+      }
+      #docs td:last-child {
+        color: var(--text-2);
       }
 
       /* Editor: gutter + highlighted <pre> under a transparent <textarea> */
       #editor {
         display: flex;
+        padding: 0;
         overflow: hidden;
         height: max(320px, calc(100vh - 360px));
         font-family: var(--code-font);
@@ -94,10 +103,10 @@
         min-width: 44px;
         text-align: right;
         user-select: none;
-        color: var(--theme-dismiss);
-        background: light-dark(var(--neutral-50), hsl(240 5.9% 9%));
-        border-right: 1px solid var(--theme-box-border);
-        border-radius: var(--spacing-medium) 0 0 var(--spacing-medium);
+        color: var(--text-3);
+        background: var(--surface-2);
+        border-right: 1px solid var(--border);
+        border-radius: calc(var(--radius-lg) - 1px) 0 0 calc(var(--radius-lg) - 1px);
       }
       #gutter_inner > div {
         padding: 0 10px 0 8px;
@@ -105,7 +114,7 @@
       }
       #gutter_inner > div.error {
         background: var(--error-line);
-        color: light-dark(var(--red-600), var(--red-500));
+        color: var(--error);
         font-weight: bold;
       }
       #code_area {
@@ -152,8 +161,12 @@
         outline: none;
         background: transparent;
         color: transparent;
-        caret-color: light-dark(var(--neutral-900), var(--neutral-100));
+        caret-color: var(--text);
         overflow: auto;
+      }
+      #editor:focus-within {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: 1px;
       }
       #code::selection {
         background: var(--theme-selection);
@@ -167,17 +180,16 @@
       .t-ph { color: var(--tok-placeholder); font-weight: bold; }
 
       #test {
-        padding: var(--spacing-large);
-        gap: var(--spacing-medium);
-      }
-      #test h2 {
-        font-size: 1.1rem;
+        gap: var(--space-5);
       }
       #test .fields {
         display: grid;
         grid-template-columns: max-content 1fr;
-        gap: var(--spacing-medium) var(--spacing-large);
+        gap: var(--space-4) var(--space-5);
         align-items: center;
+      }
+      #test .fields label {
+        color: var(--text-2);
       }
       #test .fields input {
         width: 100%;
@@ -185,18 +197,19 @@
       }
       #test_result {
         font-family: var(--code-font);
-        background: light-dark(var(--neutral-100), var(--neutral-900));
-        border-radius: var(--spacing-medium);
-        padding: var(--spacing-medium) var(--spacing-large);
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: var(--space-4) var(--space-5);
         word-break: break-all;
         user-select: text;
       }
       #test_result .dim {
-        opacity: 0.6;
+        color: var(--text-3);
       }
       #test_rule {
-        font-size: 0.9rem;
-        opacity: 0.75;
+        font-size: var(--text-sm);
+        color: var(--text-3);
       }
       @media (max-width: 520px) {
         #test .fields {

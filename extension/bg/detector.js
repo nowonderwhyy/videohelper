@@ -65,8 +65,28 @@ const PROBE_SITES = [
   /^https?:\/\/(www\.)?mixcloud\.com\/[^/]+\/[^/]+/i,
 ];
 
+// Playlist pages: the helper lists their videos. A YouTube watch page with list= shows a video
+// and its playlist, so it gets both.
+const PLAYLIST_SITES = [
+  /^https?:\/\/(www\.|m\.|music\.)?youtube\.com\/(playlist|watch)\?(.*&)?list=[\w-]+/i,
+  /^https?:\/\/youtu\.be\/[\w-]+\?(.*&)?list=[\w-]+/i,
+  /^https?:\/\/(www\.)?vimeo\.com\/(showcase|album)\/\d+/i,
+  /^https?:\/\/soundcloud\.com\/[^/]+\/sets\/[^/?#]+/i,
+  /^https?:\/\/[^/]+\.bandcamp\.com\/album\//i,
+  /^https?:\/\/(www\.)?dailymotion\.com\/playlist\//i,
+];
+
+export function isPlaylistUrl(url) {
+  return PLAYLIST_SITES.some((re) => re.test(url || ''));
+}
+
+// A playlist URL that also plays one of its videos.
+function showsVideo(url) {
+  return /youtube\.com\/watch\?(.*&)?v=[\w-]+/i.test(url || '') || /youtu\.be\/[\w-]+/i.test(url || '');
+}
+
 export function isProbeSite(url) {
-  return PROBE_SITES.some((re) => re.test(url || ''));
+  return PROBE_SITES.some((re) => re.test(url || '')) || isPlaylistUrl(url);
 }
 
 // Hosts whose sniffed traffic is only fragments; rely on the yt-dlp probe instead.
@@ -474,7 +494,9 @@ export function scheduleProbe(tabId, url, { force = false, refresh = false } = {
     tabId,
     setTimeout(() => {
       probeTimers.delete(tabId);
-      probePage(tabId, url, { force, refresh }).catch((e) => console.warn('probe', e));
+      const list = isPlaylistUrl(url);
+      if (list) listPlaylist(tabId, url, { force, refresh, solo: !showsVideo(url) }).catch((e) => console.warn('playlist', e));
+      if (!list || showsVideo(url)) probePage(tabId, url, { force, refresh }).catch((e) => console.warn('probe', e));
     }, force ? 0 : 300), // short pause: sites like YouTube change the URL several times while navigating
   );
 }
@@ -490,43 +512,178 @@ export async function probePage(tabId, url, { force = false, refresh = false } =
     // The user may have navigated away while we were waiting.
     if (tab.url && stripHash(tab.url) !== stripHash(url)) return;
     tab.probe = { url, status: 'done', error: null };
-    const variants = probeVariants(result);
-    const hash = hashString(`${tabId}|ytdlp|${result.webpage_url || url}`);
-    // Replace previous probe results, but keep what the user chose for this same video.
-    const prev = tab.media.get(hash);
-    for (const [h, m] of tab.media) if (m.type === 'ytdlp') tab.media.delete(h);
-    const audioOnly = variants.length === 1 && variants[0].audio_only;
-    const media = newMedia(hash, {
-      tab_id: tabId,
-      type: 'ytdlp',
-      url: result.webpage_url || url,
-      page_url: url,
-      title: result.title || null,
-      thumbnail_url: result.thumbnail || null,
-      duration: result.is_live ? null : result.duration || null,
-      live: !!result.is_live,
-      has_drm: !!result.has_drm,
-      subtitles: result.subtitles || [],
-      extractor: result.extractor || '',
-      uploader: result.uploader || '',
-      audio_source: audioOnly,
-      headers: { 'User-Agent': navigator.userAgent, Referer: url },
-      incognito: tab.incognito,
-      variants,
-    });
-    if (prev) {
-      const label = prev.variants[prev.selected]?.label;
-      const same = variants.findIndex((v) => v.label === label);
-      if (same >= 0) media.selected = same;
-      if (prev.user_renamed) Object.assign(media, { filename: prev.filename, user_renamed: true });
-      media.dismissed = !!prev.dismissed;
-      media.discovered_at = prev.discovered_at;
-    }
-    media.size = variants[media.selected]?.size || null;
-    addMedia(tab, media);
+    addProbeMedia(tab, url, result);
   } catch (e) {
     tab.probe = { url, status: 'error', error: String(e.message || e) };
     broadcast();
+  }
+}
+
+// Media from a yt-dlp analysis: of the page, or of a link pasted in the panel (fromLink).
+function addProbeMedia(tab, url, result, { fromLink = false } = {}) {
+  const variants = probeVariants(result);
+  const hash = hashString(`${tab.id}|ytdlp|${result.webpage_url || url}`);
+  // Replace previous probe results (not pasted links), but keep what the user chose for this same video.
+  const prev = tab.media.get(hash);
+  if (!fromLink) for (const [h, m] of tab.media) if (m.type === 'ytdlp' && !m.from_link) tab.media.delete(h);
+  const audioOnly = variants.length === 1 && variants[0].audio_only;
+  const media = newMedia(hash, {
+    tab_id: tab.id,
+    type: 'ytdlp',
+    url: result.webpage_url || url,
+    page_url: url,
+    title: result.title || null,
+    thumbnail_url: result.thumbnail || null,
+    duration: result.is_live ? null : result.duration || null,
+    live: !!result.is_live,
+    has_drm: !!result.has_drm,
+    subtitles: result.subtitles || [],
+    extractor: result.extractor || '',
+    uploader: result.uploader || '',
+    audio_source: audioOnly,
+    headers: { 'User-Agent': navigator.userAgent, Referer: url },
+    incognito: tab.incognito,
+    variants,
+    from_link: fromLink,
+  });
+  if (prev) {
+    const label = prev.variants[prev.selected]?.label;
+    const same = variants.findIndex((v) => v.label === label);
+    if (same >= 0) media.selected = same;
+    if (prev.user_renamed) Object.assign(media, { filename: prev.filename, user_renamed: true });
+    media.dismissed = !fromLink && !!prev.dismissed; // pasting a link again shows it again
+    media.discovered_at = prev.discovered_at;
+  }
+  media.size = variants[media.selected]?.size || null;
+  addMedia(tab, media);
+  return media;
+}
+
+// ---- Playlists (the helper lists their videos without analysing each one) -------------
+
+// The same playlist whichever of its videos plays (YouTube changes v= and index= as it plays).
+function playlistKey(url) {
+  try {
+    const u = new URL(url);
+    const list = u.searchParams.get('list');
+    if (list && /(^|\.)(youtube\.com|youtu\.be)$/i.test(u.hostname)) return `yt:${list}`;
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return url || '';
+  }
+}
+
+// A helper from before playlists answers "Unknown command".
+function helperError(e) {
+  const msg = String(e?.message || e);
+  return /Unknown command/i.test(msg) ? 'The local helper is out of date. Restart the browser, then try again.' : msg;
+}
+
+function playlistFrom(tab, url, result, source) {
+  const key = playlistKey(result.webpage_url || url);
+  const entries = (result.entries || []).map((e) => ({ index: e.index, id: e.id, url: e.url, title: e.title, duration: e.duration || null, thumbnail: e.thumbnail || null }));
+  return {
+    hash: hashString(`${tab.id}|playlist|${key}`),
+    key,
+    source, // 'page' | 'link'
+    url: result.webpage_url || url,
+    page_url: url,
+    title: result.title || '',
+    uploader: result.uploader || '',
+    thumbnail_url: result.thumbnail || entries[0]?.thumbnail || null,
+    favicon_url: source === 'page' ? tab.favicon_url || null : null,
+    entries,
+    count: entries.length,
+    total: result.total || null,
+    truncated: !!result.truncated,
+    unavailable: result.unavailable || 0,
+    incognito: !!tab.incognito,
+    discovered_at: Date.now(),
+  };
+}
+
+// One card per playlist; the page has at most one.
+function setPlaylist(tab, pl) {
+  tab.playlists = (tab.playlists || []).filter((p) => p.hash !== pl.hash && !(pl.source === 'page' && p.source === 'page'));
+  tab.playlists.push(pl);
+  broadcast();
+}
+
+// solo: a page that is only a playlist, so its listing is the page analysis (tab.probe).
+export async function listPlaylist(tabId, url, { force = false, refresh = false, solo = false } = {}) {
+  const tab = getTab(tabId);
+  const key = playlistKey(url);
+  const last = tab.listing?.key === key ? tab.listing : null;
+  if (last?.status === 'running' && Date.now() - last.at < 160_000) return;
+  if (!refresh && (tab.playlists || []).some((p) => p.key === key && p.source === 'page')) return;
+  if (!refresh && !force && last?.status === 'error') return;
+  tab.listing = { key, status: 'running', at: Date.now() };
+  if (solo) tab.probe = { url, status: 'running', error: null };
+  broadcast();
+  try {
+    const cookies = await cookiesFor([url], tab.incognito, tabId);
+    const result = await native.request('probe_playlist', { url, cookies, refresh, headers: { 'User-Agent': navigator.userAgent, Referer: url } }, 150_000);
+    if (tab.url && playlistKey(tab.url) !== key) return; // the tab moved on to another page
+    tab.listing = { key, status: 'done', at: Date.now() };
+    if (solo) tab.probe = { url, status: 'done', error: null };
+    if (result.is_playlist) setPlaylist(tab, playlistFrom(tab, url, result, 'page'));
+    else if (solo) addProbeMedia(tab, url, result);
+  } catch (e) {
+    const error = helperError(e);
+    if (tab.listing?.key === key) tab.listing = { key, status: 'error', at: Date.now(), error };
+    if (solo && tab.probe?.url === url) tab.probe = { url, status: 'error', error };
+  }
+  broadcast();
+}
+
+// ---- Links pasted in the panel ------------------------------------------------------
+
+// A pasted link: "example.com/v/1" or a full URL. Returns null when it isn't a web address.
+function linkUrl(text) {
+  let url = String(text || '').trim();
+  if (url && !/^[a-z][a-z\d+.-]*:/i.test(url)) url = `https://${url}`;
+  try {
+    const u = new URL(url);
+    return /^https?:$/.test(u.protocol) && u.hostname.includes('.') ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+// Analyses any link with the helper and lists it like detected media (or as a playlist card).
+export async function analyseLink(tabId, text) {
+  const url = linkUrl(text);
+  if (!url) return { error: 'That isn’t a web address. Copy the link from the address bar, then paste it here.' };
+  const tab = getTab(tabId);
+  tab.link = { url, status: 'running', error: null, at: Date.now() };
+  broadcast();
+  try {
+    const cookies = await cookiesFor([url], tab.incognito, tabId);
+    const args = { url, cookies, headers: { 'User-Agent': navigator.userAgent, Referer: url } };
+    let result;
+    try {
+      result = await native.request('probe_playlist', args, 150_000);
+    } catch (e) {
+      if (!/Unknown command/i.test(String(e?.message))) throw e;
+      result = await native.request('probe', args, 120_000); // helper from before playlists
+    }
+    let added;
+    if (result.is_playlist) {
+      const pl = playlistFrom(tab, url, result, 'link');
+      setPlaylist(tab, pl);
+      added = { playlist_hash: pl.hash };
+    } else {
+      added = { media_hash: addProbeMedia(tab, url, result, { fromLink: true }).hash };
+    }
+    if (tab.link?.url === url) tab.link = null;
+    broadcast();
+    return added;
+  } catch (e) {
+    const error = helperError(e);
+    if (tab.link?.url === url) tab.link = { url, status: 'error', error, at: Date.now() };
+    broadcast();
+    return { error };
   }
 }
 
@@ -578,8 +735,9 @@ export async function loadSmartnaming() {
 function applyNaming(tab, media) {
   if (!smartnaming) return;
   const rule = findRule(smartnaming, media.page_url || tab.url || '');
-  const page = tab.page || {};
-  const docTitle = page.title || tab.title || '';
+  // A pasted link has nothing to do with the page open in the tab.
+  const page = (!media.from_link && tab.page) || {};
+  const docTitle = media.from_link ? media.title || '' : page.title || tab.title || '';
   const res = applySmartnaming(rule, {
     title: rule.force_doc_title ? docTitle : media.title || docTitle,
     doc_title: docTitle,
@@ -589,6 +747,13 @@ function applyNaming(tab, media) {
   if (!media.user_renamed) media.filename = res.basename || sanitizeFilename(fallbackName(media));
   media.subdir = res.subdir ? sanitizeSubdir(res.subdir) : '';
   media.smartnaming_selector = rule.selector || null;
+}
+
+// File name and sub folder that smartnaming gives a video (used for playlist videos).
+export function nameFor(pageUrl, title) {
+  const rule = smartnaming ? findRule(smartnaming, pageUrl || '') : null;
+  const res = rule ? applySmartnaming(rule, { title: title || '', doc_title: title || '', hostname: hostnameOf(pageUrl), selector_text: null }) : {};
+  return { basename: res.basename || sanitizeFilename(title || 'video'), subdir: res.subdir ? sanitizeSubdir(res.subdir) : '' };
 }
 
 function fallbackName(media) {
@@ -662,6 +827,7 @@ async function enrichTab(tabId) {
   const page = tab.page || {};
   const sniffed = [...tab.media.values()].filter((m) => m.type !== 'ytdlp');
   for (const m of tab.media.values()) {
+    if (m.from_link) continue;
     if (m.type !== 'ytdlp' && !m.thumbnail_url) {
       m.thumbnail_url = (sniffed.length === 1 && page.posters?.[0]) || page.og_image || page.posters?.[0] || null;
     }
@@ -725,8 +891,13 @@ async function makePreview(media) {
 export function clearTab(tabId, { keepProbe = false } = {}) {
   const tab = state.tabs.get(tabId);
   if (!tab) return;
+  // Links pasted in the panel stay until removed: they don't belong to the page.
+  const links = [...tab.media.values()].filter((m) => m.from_link);
   for (const h of tab.media.keys()) state.previews.delete(h);
   tab.media.clear();
+  for (const m of links) tab.media.set(m.hash, m);
+  tab.playlists = (tab.playlists || []).filter((p) => p.source === 'link');
+  tab.listing = null;
   tab.children.clear();
   tab.manifestDirs = [];
   tab.page = null;
@@ -741,8 +912,12 @@ export function onTabUrlChanged(tabId, url, { spa = false } = {}) {
   if (spa) {
     // Single-page navigation: drop site-probe results and media of the old page URL.
     if (stripHash(prev) !== stripHash(url)) {
-      for (const [h, m] of tab.media) if (m.type === 'ytdlp') tab.media.delete(h);
+      for (const [h, m] of tab.media) if (m.type === 'ytdlp' && !m.from_link) tab.media.delete(h);
       tab.probe = null;
+      // The playlist stays while the tab plays its videos.
+      const key = isPlaylistUrl(url) ? playlistKey(url) : null;
+      tab.playlists = (tab.playlists || []).filter((p) => p.source === 'link' || p.key === key);
+      if (tab.listing && tab.listing.key !== key) tab.listing = null;
       broadcast();
     }
   } else {

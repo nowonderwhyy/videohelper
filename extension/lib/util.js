@@ -34,6 +34,30 @@ export function formatDuration(seconds) {
   return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
 }
 
+// "90", "1:30", "1:02:03" (also "1:30.5") -> seconds; NaN when it isn't a time.
+export function parseTime(text) {
+  const t = String(text ?? '').trim();
+  if (!/^(?:\d+:){0,2}\d+(?:\.\d+)?$/.test(t)) return NaN;
+  const parts = t.split(':').map(Number);
+  if (parts.slice(1).some((p) => p >= 60)) return NaN;
+  return parts.reduce((total, p) => total * 60 + p, 0);
+}
+
+// 90 -> "1m30s", 3723.5 -> "1h02m03.5s" (file names can't contain ":").
+export function formatPartTime(seconds) {
+  const ms = Math.round(seconds * 1000);
+  const h = Math.floor(ms / 3_600_000);
+  const m = Math.floor((ms % 3_600_000) / 60_000);
+  const s = (ms % 60_000) / 1000;
+  const ss = `${s < 10 ? '0' : ''}${s}`;
+  return h ? `${h}h${String(m).padStart(2, '0')}m${ss}s` : `${m}m${ss}s`;
+}
+
+// File name suffix of a downloaded part: "1m30s–2m45s".
+export function partLabel(start, end) {
+  return `${formatPartTime(start)}–${formatPartTime(end)}`;
+}
+
 export function formatEta(seconds) {
   if (seconds == null || !isFinite(seconds) || seconds <= 0) return '';
   return formatDuration(seconds);

@@ -27,8 +27,15 @@ export const DEFAULT_SETTINGS = Object.freeze({
   // Faster downloads: connections per file (aria2c, when installed) / stream pieces at once.
   connections_per_download: 8,
   use_aria2c: true,
+  // Max speed of each download in MB/s; 0 = no limit.
+  speed_limit: 0,
 
+  // Limit YouTube downloads to 4 MB/s (on top of speed_limit).
   youtube_throttle: false,
+  // Title, chapters and cover art (audio) in files from sites yt-dlp analyses.
+  embed_metadata: true,
+  // Let the helper check for a newer yt-dlp once a day, while nothing is downloading.
+  auto_update_ytdlp: true,
   prefer_original_audio: true,
   audio_languages: [],
   subtitle_languages: [],

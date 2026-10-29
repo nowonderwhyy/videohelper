@@ -8,62 +8,77 @@
     <link rel="stylesheet" href="common.css" />
     <style>
       .page-main > section {
-        padding: var(--spacing-large) var(--spacing-x-large);
         display: flex;
         flex-direction: column;
-        gap: var(--spacing-medium);
+        gap: var(--space-4);
+      }
+      .page-main > section > p,
+      .page-main li,
+      table.actions td:last-child {
+        color: var(--text-2);
+      }
+      .page-main strong,
+      .page-main b {
+        color: var(--text);
+        font-weight: 600;
       }
       .page-main h2 {
-        font-size: 1.25rem;
-        font-weight: 600;
-        scroll-margin-top: var(--spacing-large);
+        scroll-margin-top: var(--space-5);
       }
       .page-main h3 {
-        font-size: 1.05rem;
+        font-size: var(--text-md);
         font-weight: 600;
-        margin-top: var(--spacing-medium);
+        margin-top: var(--space-3);
       }
       .page-main ul,
       .page-main ol {
-        padding-left: 1.6em;
+        padding-left: 1.5em;
         display: flex;
         flex-direction: column;
-        gap: var(--spacing-small);
+        gap: var(--space-2);
       }
-      .page-main code,
-      .page-main kbd {
-        font-family: ui-monospace, monospace;
-        font-size: 0.95em;
+      .page-main li::marker {
+        color: var(--text-3);
+      }
+      .page-main code {
+        font-size: 0.92em;
+        padding: 1px 4px;
+        border-radius: var(--radius-sm);
+        background: var(--chip);
+        color: var(--text);
       }
       .page-main kbd {
-        border: 1px solid var(--theme-control-border);
+        font-size: 0.9em;
+        padding: 1px 6px;
+        border: 1px solid var(--border-strong);
         border-bottom-width: 2px;
-        border-radius: 4px;
-        padding: 0 4px;
-        background: var(--theme-control-bg);
+        border-radius: var(--radius-sm);
+        background: var(--surface-2);
+        color: var(--text);
       }
       .page-main pre {
-        font-family: ui-monospace, monospace;
-        background: light-dark(var(--neutral-100), var(--neutral-900));
-        border-radius: var(--spacing-medium);
-        padding: var(--spacing-medium) var(--spacing-large);
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: var(--space-4) var(--space-5);
         overflow-x: auto;
       }
       #toc {
         columns: 2 220px;
         display: block;
+        margin-top: var(--space-2);
         padding-left: 1.4em;
       }
       #toc li {
-        margin-bottom: var(--spacing-small);
+        margin-bottom: var(--space-2);
       }
       table.actions {
         border-collapse: collapse;
         width: 100%;
       }
       table.actions td {
-        padding: var(--spacing-small) var(--spacing-large) var(--spacing-small) 0;
-        border-bottom: var(--hardware-pixel) solid var(--theme-box-border);
+        padding: var(--space-3) var(--space-5) var(--space-3) 0;
+        border-bottom: 1px solid var(--border);
         vertical-align: top;
       }
       table.actions tr:last-child td {
@@ -75,28 +90,30 @@
       }
       .ico {
         display: inline-flex;
-        vertical-align: middle;
+        vertical-align: -3px;
         width: 16px;
         height: 16px;
-        margin-right: 4px;
+        margin-right: 6px;
+        color: var(--text-3);
       }
       .ico svg {
         width: 16px;
         height: 16px;
       }
-      .lead {
-        font-size: 1.1rem;
+      .page-main > section > p.lead {
+        font-size: var(--text-lg);
+        color: var(--text);
       }
       .footer {
-        opacity: 0.6;
+        color: var(--text-3);
         text-align: center;
-        font-size: 0.9rem;
+        font-size: var(--text-sm);
       }
     </style>
   </head>
   <body class="page">
     <vbox class="page-main" id="main">
-      <h1><img src="../icons/logo-128.png" alt="" /><span>VideoHelper Help</span></h1>
+      <h1><img src="../icons/logo-128.png" alt="" /><span>VideoHelper help</span></h1>
 
       <section class="roundedbox">
         <p class="lead">
@@ -144,7 +161,8 @@
         </ol>
         <h3>Update or remove</h3>
         <ul>
-          <li>Sites change often. If downloads from a site start failing, use <strong>Settings → Local helper → Update yt-dlp</strong>.</li>
+          <li>Sites change often, so yt-dlp is kept up to date: once a day, while nothing is downloading, the helper checks for a newer version and installs it (<strong>Settings → Local helper → Keep yt-dlp up to date</strong>). The yt-dlp line there shows when it last checked.</li>
+          <li>If downloads from a site start failing, use <strong>Update yt-dlp</strong> to update right away.</li>
           <li>To remove the helper, run <code>helper\uninstall.bat</code>. Your downloaded files are not touched.</li>
         </ul>
       </section>
@@ -174,13 +192,19 @@
         <table class="actions">
           <tr><td><span class="ico" data-icon="settings"></span>Settings</td><td>Download folder, quality, MKV, notifications, history, appearance, the local helper status, and more.</td></tr>
           <tr><td>No video?</td><td>Tips for when nothing is detected, plus <strong>Force detection</strong> and <strong>Scan page with yt-dlp</strong>.</td></tr>
+          <tr><td><span class="ico" data-icon="link"></span>Paste a link</td><td>Downloads from a link without opening its page. Paste a video or playlist link and it's listed like a detected video (<span class="tag">link</span>).</td></tr>
+          <tr><td>Select all / Download N selected</td><td>When a page has two or more videos, tick the ones you want (or <strong>Select all</strong>) to download them together, each in the quality chosen on its card.</td></tr>
+          <tr><td><span class="ico" data-icon="download"></span>Download playlist</td><td>On a playlist page (YouTube, Vimeo showcases, SoundCloud sets, Bandcamp albums…), downloads every video, or the ones ticked under <strong>Choose videos</strong>, in one quality. They go into a folder named after the playlist, as "01 - Title", "02 - Title"… Up to 300 videos are listed.</td></tr>
           <tr><td><span class="ico" data-icon="history"></span>History</td><td>Opens your download history (only if you enabled it).</td></tr>
           <tr><td><span class="ico" data-icon="folder"></span>Download folder</td><td>Opens the folder where files are saved.</td></tr>
           <tr><td><span class="ico" data-icon="trash"></span>Clear</td><td>Clears finished downloads from the panel (files stay on disk).</td></tr>
           <tr><td><span class="ico" data-icon="popup"></span>/<span class="ico" data-icon="sidebar"></span> Popup / Sidebar</td><td>Show the panel as a popup or in the browser's side panel.</td></tr>
-          <tr><td><span class="ico" data-icon="stop"></span>Stop</td><td>Cancels a download. For live streams it stops recording and keeps what was recorded.</td></tr>
+          <tr><td><span class="ico" data-icon="stop"></span>Stop</td><td>Cancels a download and deletes what it downloaded so far. For live streams it stops recording and keeps what was recorded.</td></tr>
+          <tr><td><span class="ico" data-icon="stop"></span>Stop all</td><td>Cancels the waiting and running downloads of a playlist (or of the videos you picked together).</td></tr>
+          <tr><td><span class="ico" data-icon="pause"></span>Pause / <span class="ico" data-icon="play"></span>Resume</td><td>Pause stops a download but keeps what it downloaded; Resume continues from there. Paused downloads don't count toward "Downloads at the same time".</td></tr>
+          <tr><td>Interrupted</td><td>A download that was running when the browser or the local helper closed. <strong>Resume</strong> continues it; <strong>Remove</strong> deletes what it had downloaded.</td></tr>
           <tr><td><span class="ico" data-icon="play"></span>Play / <span class="ico" data-icon="folder"></span></td><td>Opens a finished file in your default player, or shows it in its folder.</td></tr>
-          <tr><td><span class="ico" data-icon="retry"></span>Retry</td><td>Downloads the same media again.</td></tr>
+          <tr><td><span class="ico" data-icon="retry"></span>Retry</td><td>Downloads the same media again. After a network error it continues where the download stopped.</td></tr>
           <tr><td><span class="ico" data-icon="not_playing"></span>Not playing?</td><td>Re-encodes the file to a widely compatible MP4 (H.264/AAC) next to the original.</td></tr>
         </table>
       </section>
@@ -191,12 +215,14 @@
         <table class="actions">
           <tr><td><span class="ico" data-icon="download"></span>Download</td><td>Saves audio and video into your download folder as MP4 (or MKV if you prefer it in Settings).</td></tr>
           <tr><td><span class="ico" data-icon="download_as"></span>Download As…</td><td>Asks where to save the file and under which name.</td></tr>
+          <tr><td>Download part…</td><td>Saves only a stretch of the video. Type the start and end (like <code>90</code>, <code>1:30</code> or <code>1:02:03</code>); the file name gets the times, e.g. “My video (1m30s–2m45s)”. A normal cut can start a few seconds early; <strong>Precise cut</strong> is exact but slower. Not for live streams.</td></tr>
           <tr><td><span class="ico" data-icon="audio"></span>Audio</td><td>Saves only the sound, as MP3 or M4A (Settings → Downloads).</td></tr>
           <tr><td><span class="ico" data-icon="copy"></span>Copy URL</td><td>Copies the media address to the clipboard, e.g. to use in another program.</td></tr>
           <tr><td>Always …</td><td>"Always Download As…", "Always audio only for this website" and "Always copy URL" make that action the default.</td></tr>
           <tr><td>Smartnaming</td><td>Opens the file-naming rules editor.</td></tr>
           <tr><td>Details</td><td>Shows everything VideoHelper knows about the media (URLs, qualities, headers).</td></tr>
         </table>
+        <p>Files from sites the helper analyses also get the video's title, artist, date, description and chapters, and MP3/M4A files its thumbnail as cover art (<strong>Settings → YouTube &amp; supported sites → Add title, chapters and cover art to files</strong>). The page's address isn't added.</p>
       </section>
 
       <section class="roundedbox" id="smartnaming">
@@ -248,21 +274,23 @@ directory = 'example'</pre>
           <li><strong>Settings → Downloads → Connections per download</strong> sets how many (8 by default). Streams (HLS/DASH) also download that many pieces at once.</li>
           <li>YouTube always uses yt-dlp's own downloader: it slows chunked downloads to a crawl.</li>
           <li>If a site refuses several connections, the download automatically starts over with one.</li>
+          <li>Check <strong>Settings → Downloads → Limit download speed</strong>: it caps each download (parts from <strong>Download part…</strong> aren't limited).</li>
         </ul>
         <h3>DRM</h3>
         <p>Paid streaming services protect videos with DRM (Widevine, PlayReady, FairPlay). VideoHelper does not and will not download those.</p>
         <h3>YouTube</h3>
-        <p>YouTube works through the local helper (yt-dlp). If YouTube downloads get blocked, turn on <strong>Settings → YouTube → Throttle</strong> and try again later.</p>
+        <p>YouTube works through the local helper (yt-dlp). If YouTube downloads get blocked, turn on <strong>Settings → YouTube &amp; supported sites → Limit YouTube downloads to 4 MB/s</strong> and try again later.</p>
       </section>
 
       <section class="roundedbox" id="privacy">
         <h2>Privacy</h2>
         <ul>
           <li>Everything stays on this PC: settings, smartnaming rules and history live in the browser's local extension storage; files go to your folder.</li>
-          <li>The only network traffic is the normal requests to the video sites themselves (made by your browser and the helper).</li>
+          <li>The only network traffic is the normal requests to the video sites themselves (made by your browser and the helper), and once a day the helper asking pypi.org (Python's package index) for a newer yt-dlp. Turn off <strong>Keep yt-dlp up to date</strong> to stop that; <code>%LOCALAPPDATA%\VideoHelper\ytdlp-update.json</code> only keeps the dates and the version.</li>
           <li>Download history is off unless you turn it on, and you can clear it any time.</li>
           <li>The helper's log (<code>%LOCALAPPDATA%\VideoHelper\host.log</code>) only records which commands ran and what went wrong: no web addresses, titles or file names. <strong>Settings → Local helper → Clear helper log</strong> empties it.</li>
           <li>Page analyses are kept in <code>%TEMP%\VideoHelper-info</code> for 20 minutes so downloads start faster (titles and stream links, no cookies). Older ones are deleted when the helper starts, after each analysis and when it exits.</li>
+          <li>Paused and interrupted downloads keep their partial files in <code>%TEMP%</code> (or in a hidden <code>.videohelper</code> folder in the download folder when that is on another drive) until they finish or you stop or remove them, at most 7 days. The browser remembers them without cookies; Resume gets fresh ones. From private windows nothing is kept after a failure, and paused downloads are deleted when the last private window closes.</li>
         </ul>
         <p>Use VideoHelper only for content you have the right to download.</p>
       </section>
