@@ -5,26 +5,42 @@ const DRM_KEYFORMATS = /widevine|playready|fairplay|com\.apple\.streamingkeydeli
 
 function parseAttributes(str) {
   const attrs = {};
-  const re = /([A-Z0-9-]+)=("[^"]*"|[^,]*)/gi;
-  let m;
-  while ((m = re.exec(str))) {
-    let v = m[2];
-    if (v.startsWith('"')) v = v.slice(1, -1);
-    attrs[m[1].toUpperCase()] = v;
+  const re = /(?:^|,)\s*([A-Z0-9-]+)\s*=\s*(?:"([^"]*)"|([^,]*))/gi;
+  for (const m of str.matchAll(re)) {
+    attrs[m[1].toUpperCase()] = m[2] ?? m[3].trim();
   }
   return attrs;
 }
 
 function resolveUrl(base, rel) {
   try {
-    return new URL(rel, base).toString();
+    const url = new URL(rel, base);
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password) return null;
+    return url.href;
   } catch {
-    return rel;
+    return null;
   }
 }
 
+function positiveInt(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function roundedFps(rate) {
+  const [num, den = 1] = String(rate || '').split('/').map(Number);
+  return positiveInt(Math.round(num / den));
+}
+
+function isDrmKey(a) {
+  const identity = /^identity$/i.test(a.KEYFORMAT || 'identity');
+  return /^SAMPLE-AES/i.test(a.METHOD || '') || DRM_KEYFORMATS.test(a.KEYFORMAT || '') ||
+    /^skd:/i.test(a.URI || '') || (!identity && DRM_KEYFORMATS.test(a.URI || ''));
+}
+
 export function isHlsMaster(text) {
-  return /#EXT-X-STREAM-INF/i.test(text);
+  return /^[ \t]*#EXT-X-STREAM-INF:/im.test(text);
 }
 
 // Parse a media (non-master) playlist: duration, live flag, DRM.
@@ -41,9 +57,7 @@ export function parseHlsMedia(text) {
   for (const m of text.matchAll(/#EXT-X-(?:SESSION-)?KEY:(.*)/gi)) {
     const a = parseAttributes(m[1]);
     if (a.METHOD && a.METHOD !== 'NONE') encrypted = true;
-    if ((a.METHOD || '').startsWith('SAMPLE-AES') || DRM_KEYFORMATS.test(a.KEYFORMAT || '') || DRM_KEYFORMATS.test(a.URI || '')) {
-      if (!/identity/i.test(a.KEYFORMAT || 'identity') || (a.METHOD || '').startsWith('SAMPLE-AES')) drm = true;
-    }
+    if (isDrmKey(a)) drm = true;
   }
   return { duration, segments, live: !ended, drm, encrypted };
 }
@@ -56,31 +70,32 @@ export function parseHlsMaster(text, baseUrl) {
   let drm = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
-    if (line.startsWith('#EXT-X-STREAM-INF:')) {
+    if (/^#EXT-X-STREAM-INF:/i.test(line)) {
       const a = parseAttributes(line.slice('#EXT-X-STREAM-INF:'.length));
       let uri = '';
       for (let j = i + 1; j < lines.length; j++) {
         const l = lines[j].trim();
         if (!l) continue;
+        if (/^#EXT/i.test(l)) break; // Missing URI: don't steal the next variant's URL or skip a key.
         if (l.startsWith('#')) continue;
-        uri = l;
+        uri = resolveUrl(baseUrl, l);
         i = j;
         break;
       }
       if (!uri) continue;
-      const [w, h] = (a.RESOLUTION || '').split('x').map((x) => parseInt(x, 10));
-      const bandwidth = parseInt(a['AVERAGE-BANDWIDTH'] || a.BANDWIDTH || '0', 10) || 0;
+      const [w, h] = (a.RESOLUTION || '').split(/x/i).map(positiveInt);
+      const bandwidth = positiveInt(a['AVERAGE-BANDWIDTH']) || positiveInt(a.BANDWIDTH) || 0;
       variants.push({
-        url: resolveUrl(baseUrl, uri),
+        url: uri,
         width: w || null,
         height: h || null,
         bandwidth,
-        peak_bandwidth: parseInt(a.BANDWIDTH || '0', 10) || bandwidth,
+        peak_bandwidth: positiveInt(a.BANDWIDTH) || bandwidth,
         codecs: a.CODECS || '',
-        fps: a['FRAME-RATE'] ? Math.round(parseFloat(a['FRAME-RATE'])) : null,
+        fps: roundedFps(a['FRAME-RATE']),
         audio_group: a.AUDIO || null,
       });
-    } else if (line.startsWith('#EXT-X-MEDIA:')) {
+    } else if (/^#EXT-X-MEDIA:/i.test(line)) {
       const a = parseAttributes(line.slice('#EXT-X-MEDIA:'.length));
       const item = {
         type: (a.TYPE || '').toUpperCase(),
@@ -92,9 +107,9 @@ export function parseHlsMaster(text, baseUrl) {
       };
       if (item.type === 'AUDIO') audio.push(item);
       else if (item.type === 'SUBTITLES') subtitles.push(item);
-    } else if (/^#EXT-X-SESSION-KEY:/i.test(line)) {
+    } else if (/^#EXT-X-(?:SESSION-)?KEY:/i.test(line)) {
       const a = parseAttributes(line.slice(line.indexOf(':') + 1));
-      if ((a.METHOD || '').startsWith('SAMPLE-AES') || DRM_KEYFORMATS.test(a.KEYFORMAT || '')) drm = true;
+      if (isDrmKey(a)) drm = true;
     }
   }
   // Video-less variants (audio only) have codecs like mp4a only.
@@ -113,61 +128,67 @@ function parseIsoDuration(str) {
 
 function xmlAttrs(tag) {
   const attrs = {};
-  for (const m of tag.matchAll(/([\w:.-]+)\s*=\s*("([^"]*)"|'([^']*)')/g)) {
+  for (const m of tag.matchAll(/(?:^|\s)([\w:.-]+)\s*=\s*("([^"]*)"|'([^']*)')/g)) {
     attrs[m[1]] = m[3] ?? m[4] ?? '';
   }
   return attrs;
 }
 
 export function parseDash(text) {
-  const mpdTag = /<MPD\b[^>]*>/i.exec(text)?.[0] || '';
-  const mpd = xmlAttrs(mpdTag);
-  const live = (mpd.type || '').toLowerCase() === 'dynamic';
-  const duration = parseIsoDuration(mpd.mediaPresentationDuration);
-  const drm = /<ContentProtection\b[^>]*schemeIdUri\s*=\s*["']urn:uuid:(edef8ba9|9a04f079|94ce86fb)/i.test(text);
+  let mpd = null;
+  let set = null;
+  let drm = false;
   const video = [];
   const audio = [];
   const subtitles = [];
 
-  const adaptationRe = /<AdaptationSet\b([^>]*)>([\s\S]*?)<\/AdaptationSet>/gi;
-  let am;
-  while ((am = adaptationRe.exec(text))) {
-    const set = xmlAttrs(`<x ${am[1]}>`);
-    const body = am[2];
-    const setType = (set.contentType || set.mimeType || '').toLowerCase();
-    const repRe = /<Representation\b([^>]*?)(\/>|>)/gi;
-    let rm;
-    while ((rm = repRe.exec(body))) {
-      const r = xmlAttrs(`<x ${rm[1]}>`);
-      const mime = (r.mimeType || set.mimeType || '').toLowerCase();
-      const codecs = r.codecs || set.codecs || '';
-      const kind = mime.startsWith('video') || setType.startsWith('video') ? 'video'
-        : mime.startsWith('audio') || setType.startsWith('audio') ? 'audio'
-        : mime.includes('text') || mime.includes('ttml') || setType.startsWith('text') ? 'text'
-        : /avc|hvc|hev|vp0?9|av01/i.test(codecs) ? 'video'
-        : /mp4a|opus|ac-3|ec-3|vorbis/i.test(codecs) ? 'audio' : 'other';
-      const item = {
-        id: r.id || '',
-        bandwidth: parseInt(r.bandwidth || '0', 10) || 0,
-        width: parseInt(r.width || set.width || '0', 10) || null,
-        height: parseInt(r.height || set.height || '0', 10) || null,
-        codecs,
-        mime,
-        language: set.lang || r.lang || '',
-        fps: r.frameRate || set.frameRate ? Math.round(evalFraction(r.frameRate || set.frameRate)) : null,
-      };
-      if (kind === 'video') video.push(item);
-      else if (kind === 'audio') audio.push(item);
-      else if (kind === 'text') subtitles.push(item);
+  // Read just the tags needed for the picker. DASH can use a default XML namespace or a prefix.
+  const xml = text.replace(/<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?(?:\]\]>|$)/g, '');
+  const tags = /<(\/?)(?:[\w.-]+:)?(MPD|AdaptationSet|Representation|ContentProtection)(?=[\s/>])([^<>]*)>/gi;
+  for (const [, closing, tag, attrs] of xml.matchAll(tags)) {
+    const name = tag.toLowerCase();
+    if (name === 'mpd') {
+      if (closing) break;
+      mpd = xmlAttrs(attrs);
+      continue;
     }
+    if (!mpd) continue;
+    if (name === 'contentprotection') {
+      // Common Encryption can be signalled without a vendor-specific DRM UUID.
+      if (/\bschemeIdUri\s*=\s*["']urn:(?:uuid:|mpeg:dash:mp4protection:)/i.test(attrs)) drm = true;
+      continue;
+    }
+    if (name === 'adaptationset') {
+      set = closing || /\/\s*$/.test(attrs) ? null : xmlAttrs(attrs);
+      continue;
+    }
+    if (closing || !set) continue;
+    const r = xmlAttrs(attrs);
+    const setType = (set.contentType || set.mimeType || '').toLowerCase();
+    const mime = (r.mimeType || set.mimeType || '').toLowerCase();
+    const codecs = r.codecs || set.codecs || '';
+    const kind = mime.startsWith('video') || setType.startsWith('video') ? 'video'
+      : mime.startsWith('audio') || setType.startsWith('audio') ? 'audio'
+      : mime.includes('text') || mime.includes('ttml') || setType.startsWith('text') ? 'text'
+      : /avc|hvc|hev|vp0?[89]|av01/i.test(codecs) ? 'video'
+      : /mp4a|opus|ac-3|ec-3|vorbis/i.test(codecs) ? 'audio' : 'other';
+    const item = {
+      id: r.id || '',
+      bandwidth: positiveInt(r.bandwidth) || 0,
+      width: positiveInt(r.width || set.width),
+      height: positiveInt(r.height || set.height),
+      codecs,
+      mime,
+      language: r.lang || set.lang || '',
+      fps: roundedFps(r.frameRate || set.frameRate),
+    };
+    if (kind === 'video') video.push(item);
+    else if (kind === 'audio') audio.push(item);
+    else if (kind === 'text') subtitles.push(item);
   }
+  const live = (mpd?.type || '').toLowerCase() === 'dynamic';
+  const duration = parseIsoDuration(mpd?.mediaPresentationDuration);
   return { live, duration, drm, video, audio, subtitles };
-}
-
-function evalFraction(s) {
-  if (!s) return 0;
-  const [a, b] = String(s).split('/').map(Number);
-  return b ? a / b : a;
 }
 
 // ---- Variant builders (yt-dlp format selectors) ----------------------------
@@ -188,26 +209,48 @@ export function codecName(codecs) {
   return { avc1: 'H.264', avc3: 'H.264', hvc1: 'HEVC', hev1: 'HEVC', av01: 'AV1', vp09: 'VP9', vp9: 'VP9', vp8: 'VP8' }[p] || null;
 }
 
-// HLS/DASH selector for one variant, applied to the master/mpd URL by yt-dlp.
-function selectorFor(height, kbps, codecs) {
-  const parts = [];
-  const tbr = kbps ? `[tbr<=${Math.ceil(kbps) + 1}]` : '';
+// Try the advertised representation first. Extractors can omit bitrate, codec or frame rate,
+// but a requested height must never silently fall back to another resolution.
+function selectorFor(variant) {
+  const filters = new Set();
+  const { id, codecs } = variant;
+  const height = positiveInt(variant.height);
+  const bandwidth = positiveInt(variant.bandwidth);
+  const fps = positiveInt(variant.fps);
+  const size = height ? `[height=${height}]` : '';
+  const rate = bandwidth ? `[tbr=${bandwidth / 1000}]` : '';
   const vc = videoCodecPrefix(codecs);
-  const vcf = vc ? `[vcodec^=${vc}]` : '';
-  if (height) {
-    if (vcf) parts.push(`bv*[height=${height}]${tbr}${vcf}+ba`, `b[height=${height}]${tbr}${vcf}`);
-    parts.push(`bv*[height=${height}]${tbr}+ba`, `b[height=${height}]${tbr}`, `bv*[height=${height}]+ba`, `b[height=${height}]`);
-  } else if (kbps) {
-    parts.push(`b${tbr}`, `bv*${tbr}+ba`);
-  }
-  parts.push('bv*+ba', 'b');
-  return parts.join('/');
+  const codec = vc ? `[vcodec^=${vc}]` : '';
+  // Match the rounded label, e.g. 59.94 and 60 both appear as 60.
+  const frames = fps > 30 ? `[fps>=${fps - 0.5}][fps<${fps + 0.5}]` : fps ? '[fps<=?30]' : '';
+  // A DASH representation ID can distinguish equal bitrates when yt-dlp omits fractional fps.
+  if (typeof id === 'string' && /^[\w.-]{1,80}$/.test(id)) filters.add(`${size}[format_id=${id}]`);
+  filters.add(size + frames + codec + rate);
+  if (height) filters.add(size + frames);
+  filters.add(size + codec + rate);
+  if (!height) filters.add(rate);
+  filters.add(size);
+  return [...filters].flatMap(f => [`bv*${f}+ba`, `b${f}`]).join('/');
+}
+
+// Collapse identical CDN mirrors without losing different frame rates or video codecs.
+function distinctVariants(variants) {
+  const seen = new Set();
+  const sorted = [...variants].sort((a, b) => (b.height || 0) - (a.height || 0) ||
+    b.bandwidth - a.bandwidth || (b.fps || 0) - (a.fps || 0));
+  return sorted.filter(v => {
+    const key = `${v.height}_${v.fps > 30 ? v.fps : 0}_${v.bandwidth}_${videoCodecPrefix(v.codecs)}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 export function hlsVariants(master, duration) {
   const withVideo = master.variants.filter((v) => v.height || !/^(mp4a|ac-3|ec-3|opus)[^,]*$/i.test(v.codecs));
   const source = withVideo.length ? withVideo : master.variants;
-  const list = source
+  const separateAudio = new Set((master.audio || []).filter(a => a.url).map(a => a.group));
+  return distinctVariants(source)
     .map((v) => {
       const kbps = v.bandwidth / 1000;
       return {
@@ -218,43 +261,28 @@ export function hlsVariants(master, duration) {
         bandwidth: v.bandwidth,
         codecs: v.codecs,
         size: duration && v.bandwidth ? Math.round((v.bandwidth * duration) / 8) : null,
-        format: selectorFor(v.height, kbps, v.codecs),
+        format: selectorFor(v),
         url: v.url,
-        separate_audio: !!(v.audio_group && master.audio.some((a) => a.group === v.audio_group && a.url)),
+        separate_audio: separateAudio.has(v.audio_group),
         demuxer: 'hls',
       };
     });
-  // De-duplicate identical height+bandwidth
-  const seen = new Set();
-  const out = [];
-  for (const v of list.sort((a, b) => (b.height || 0) - (a.height || 0) || b.bandwidth - a.bandwidth)) {
-    const key = `${v.height}_${v.bandwidth}_${videoCodecPrefix(v.codecs)}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(v);
-  }
-  return out;
 }
 
 export function dashVariants(dash) {
   const bestAudio = dash.audio.reduce((m, a) => Math.max(m, a.bandwidth), 0);
-  const seen = new Set();
   const out = [];
-  const sorted = [...dash.video].sort((a, b) => (b.height || 0) - (a.height || 0) || b.bandwidth - a.bandwidth);
-  for (const v of sorted) {
-    const key = `${v.height}_${v.bandwidth}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+  for (const v of distinctVariants(dash.video)) {
     const kbps = v.bandwidth / 1000;
     out.push({
-      label: heightLabel(v.height, v.fps) || `${Math.round(kbps)} kbps`,
+      label: heightLabel(v.height, v.fps) || (kbps ? `${Math.round(kbps)} kbps` : 'stream'),
       height: v.height,
       width: v.width,
       fps: v.fps,
       bandwidth: v.bandwidth + bestAudio,
       codecs: v.codecs,
       size: dash.duration ? Math.round(((v.bandwidth + bestAudio) * dash.duration) / 8) : null,
-      format: selectorFor(v.height, kbps, v.codecs),
+      format: selectorFor(v),
       demuxer: 'dash',
     });
   }
@@ -266,25 +294,28 @@ export function dashVariants(dash) {
 
 // Build variants from a yt-dlp probe result (YouTube and other supported sites).
 export function probeVariants(probe) {
-  const formats = Array.isArray(probe.formats) ? probe.formats : [];
-  const videoFormats = formats.filter((f) => f.vcodec && f.vcodec !== 'none' && f.height);
-  const audioFormats = formats.filter((f) => (!f.vcodec || f.vcodec === 'none') && f.acodec && f.acodec !== 'none');
+  const formats = Array.isArray(probe.formats) ? probe.formats.filter(f => f && !f.has_drm) : [];
+  // The generic HTML5 extractor can supply a height without knowing the video codec.
+  const isVideo = f => f.vcodec !== 'none' && !!(f.vcodec || positiveInt(f.height) || positiveInt(f.width));
+  const videoFormats = formats.filter(isVideo);
+  const audioFormats = formats.filter(f => !isVideo(f) && f.acodec && f.acodec !== 'none');
   const bestAudioSize = audioFormats.reduce((m, f) => Math.max(m, f.filesize || f.filesize_approx || 0), 0);
   const byHeight = new Map();
   for (const f of videoFormats) {
-    const fps = f.fps && f.fps > 30 ? Math.round(f.fps) : null;
-    const key = `${f.height}_${fps || ''}`;
+    const height = positiveInt(f.height);
+    if (!height) continue;
+    const rounded = roundedFps(f.fps);
+    const fps = rounded > 30 ? rounded : null;
+    const key = `${height}_${fps || ''}`;
     const prev = byHeight.get(key);
     const size = f.filesize || f.filesize_approx || 0;
     if (!prev || (f.tbr || 0) > (prev.tbr || 0)) {
-      byHeight.set(key, { height: f.height, width: f.width, fps, tbr: f.tbr || 0, size, hasAudio: f.acodec && f.acodec !== 'none', vcodec: f.vcodec, protocol: f.protocol || '' });
+      byHeight.set(key, { height, width: f.width, fps, tbr: f.tbr || 0, size, hasAudio: f.acodec && f.acodec !== 'none', vcodec: f.vcodec, protocol: f.protocol || '' });
     }
   }
   const variants = [...byHeight.values()]
     .sort((a, b) => b.height - a.height || (b.fps || 0) - (a.fps || 0))
     .map((v) => {
-      const fpsFilter = v.fps ? `[fps>30]` : '[fps<=?30]';
-      const fpsFilterAlt = v.fps ? `[fps>30]` : '';
       return {
         label: heightLabel(v.height, v.fps),
         height: v.height,
@@ -293,29 +324,22 @@ export function probeVariants(probe) {
         bandwidth: v.tbr ? v.tbr * 1000 : null,
         codecs: v.vcodec,
         size: v.size ? v.size + (v.hasAudio ? 0 : bestAudioSize) : null,
-        format: [
-          `bv*[height=${v.height}]${fpsFilter}+ba`,
-          `b[height=${v.height}]${fpsFilterAlt}`,
-          `bv*[height=${v.height}]+ba`,
-          `b[height=${v.height}]`,
-          'bv*+ba',
-          'b',
-        ].join('/'),
+        format: selectorFor({ height: v.height, fps: v.fps || 30 }),
         demuxer: (v.protocol || '').includes('m3u8') ? 'hls' : 'fmt',
       };
     });
   if (!variants.length) {
     // Audio-only source (e.g. SoundCloud) or unknown formats.
-    const best = audioFormats.sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0))[0];
+    const best = !videoFormats.length && audioFormats.sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0))[0];
     variants.push({
       label: best ? `${best.ext || 'audio'}${best.abr ? ` ${Math.round(best.abr)}k` : ''}` : 'best',
       height: null,
       bandwidth: best?.tbr ? best.tbr * 1000 : null,
       codecs: best?.acodec || '',
       size: best ? best.filesize || best.filesize_approx || null : null,
-      format: audioFormats.length ? 'ba/b' : 'b/bv*+ba',
+      format: best ? 'ba/b' : 'bv*+ba/b',
       demuxer: 'fmt',
-      audio_only: audioFormats.length > 0 && !videoFormats.length,
+      audio_only: !!best,
     });
   }
   return variants;
