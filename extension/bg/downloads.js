@@ -5,7 +5,7 @@ import { state, broadcast, addNotification, findMedia } from './state.js';
 import { native } from './native.js';
 import { cookiesFor, nameFor } from './detector.js';
 import { addHistoryEntry, setSettings } from '../lib/settings.js';
-import { randomId, hostnameOf, baseDomain, formatBytes, partLabel } from '../lib/util.js';
+import { randomId, hostnameOf, baseDomain, formatBytes, partLabel, mediaUrl, mediaHeaders, outputExtension } from '../lib/util.js';
 import { sanitizeFilename, sanitizeSubdir } from '../lib/smartnaming.js';
 
 const ACTIVE = new Set(['starting', 'downloading', 'processing', 'recording']);
@@ -32,18 +32,6 @@ export function actionFor(media) {
   const s = state.settings;
   const host = baseDomain(hostnameOf(media.page_url));
   return s.default_action_per_hostname?.[host] || s.default_action || 'download';
-}
-
-export function outputExtension(media, action, variant) {
-  const s = state.settings;
-  const audioOnly = action === 'download_audio' || variant?.audio_only;
-  if (audioOnly) {
-    if (media.type === 'http' && media.audio_source && action !== 'download_audio') return media.extension || s.audio_format;
-    return s.audio_format || 'mp3';
-  }
-  if (media.type === 'http') return media.extension || 'mp4';
-  if (media.live) return s.preferred_av_muxer === 'mkv' ? 'mkv' : 'mp4';
-  return s.preferred_av_muxer || 'mp4';
 }
 
 function withAudioLanguages(format) {
@@ -89,22 +77,27 @@ function freeName(dir, name) {
   return out;
 }
 
+function downloadCookies(url, media) {
+  const urls = media.type === 'http' || media.live || media.kind === 'live' ? [url] : [url, media.page_url];
+  return cookiesFor(urls, media.incognito, media.tab_id);
+}
+
 // Build the job request sent to the helper.
 async function buildRequest(media, { action, variantIndex, filename, savePath, section }) {
   const s = state.settings;
   const variant = media.variants?.[variantIndex ?? media.selected ?? 0] || null;
   const audioOnly = action === 'download_audio' || !!variant?.audio_only;
-  const ext = outputExtension(media, action, variant);
+  const ext = outputExtension(media, action, variant, s);
   const base = await defaultDir();
   const outputDir = joinPath(base, sanitizeSubdir(s.download_subdir || ''), media.subdir || '');
-  let url = media.type === 'ytdlp' ? media.url || media.page_url : media.url;
-  if (media.live && media.type === 'hls' && variant?.url && !variant.separate_audio) url = variant.url;
-  const urls = [url, media.page_url].filter(Boolean);
-  const cookies = await cookiesFor(urls, media.incognito, media.tab_id);
+  const liveChild = media.live && media.type === 'hls' && variant?.url && !variant.separate_audio;
+  const url = liveChild ? variant.url : mediaUrl(media, variant);
+  const cookies = await downloadCookies(url, media);
+  const headers = mediaHeaders(media.headers, media.url, url);
   const isYouTube = /youtube/i.test(media.extractor || '') || isYouTubePage(media.page_url);
   const part = partOf(section);
   let format = null;
-  if (media.type !== 'http') format = audioOnly ? audioOnlyFormat(media, variant) : withAudioLanguages(variant?.format || null);
+  if (media.type !== 'http' && !liveChild) format = audioOnly ? audioOnlyFormat(media, variant) : withAudioLanguages(variant?.format || null);
   return {
     job_id: randomId('j_'),
     url,
@@ -115,15 +108,12 @@ async function buildRequest(media, { action, variantIndex, filename, savePath, s
     audio_format: s.audio_format || 'mp3',
     container: s.preferred_av_muxer || 'mp4',
     output_dir: outputDir,
-    filename: (() => {
-      const name = part ? partName(filename || media.filename || 'video', part) : sanitizeFilename(filename || media.filename || 'video');
-      return savePath ? name : freeName(outputDir, name);
-    })(),
+    filename: part ? partName(filename || media.filename || 'video', part) : sanitizeFilename(filename || media.filename || 'video'),
     ext,
     save_path: savePath || null,
-    headers: Object.fromEntries(Object.entries(media.headers || {}).filter(([, v]) => v)),
+    headers,
     cookies,
-    cookie_header: media.cookie_header || null,
+    cookie_header: url === media.url ? media.cookie_header || null : null,
     subtitles: s.subtitle_languages?.length ? s.subtitle_languages : [],
     section: part,
     ...speedOptions(s),
@@ -196,7 +186,7 @@ function jobFromMedia(media, request, action, variant) {
     is_part: !!request.section, // "Download part": can't be paused
     output_kind: request.audio_only && action === 'download_audio' ? 'audio' : 'video',
     quality_label: request.audio_only ? `${String(request.audio_format || 'mp3').toUpperCase()} audio` : variant?.label || null,
-    size_estimate: request.audio_only ? null : variant?.size || media.size || null,
+    size_estimate: request.audio_only ? null : variant ? variant.size || null : media.size || null,
     incognito: !!media.incognito,
     created_at: Date.now(),
     request,
@@ -207,17 +197,22 @@ function jobFromMedia(media, request, action, variant) {
 export async function startMediaAction(media, { action, variantIndex, filename, section } = {}) {
   action = action || actionFor(media);
   if (media.has_drm) throw new Error('This media is DRM protected. VideoHelper does not download DRM content.');
-  if (action === 'copy') return { copy: media.type === 'ytdlp' ? media.url : media.url };
+  if (variantIndex != null && !media.variants?.[variantIndex]) throw new Error('That quality is no longer available.');
+  if (action === 'copy') return { copy: mediaUrl(media, media.variants?.[variantIndex ?? media.selected]) };
   if (section && media.live) throw new Error('Live streams can’t be downloaded in parts.');
   const part = partOf(section); // "Download part…"
-  if (variantIndex != null) media.selected = variantIndex;
+  // Freeze the choice before awaiting a folder picker or cookie lookup. The
+  // panel and a later player scan can both change the card in the meantime.
+  media = { ...media, selected: variantIndex ?? media.selected ?? 0 };
   // A double click (or the shortcut pressed twice) must not start the same download twice.
   const kind = action === 'download_audio' ? 'audio' : 'video';
-  const running = [...state.jobs.values()].find(
-    (j) => j.media_hash === media.hash && j.tab_id === media.tab_id && j.variant_index === (media.selected || 0) && j.output_kind === kind
+  const findRunning = () => action !== 'download_as' && [...state.jobs.values()].find(
+    (j) => j.media_hash === media.hash && j.tab_id === media.tab_id && j.output_kind === kind
+      && (media.type === 'http' ? j.request?.url === mediaUrl(media) : j.variant_index === media.selected)
       && sectionKey(j.request?.section) === sectionKey(part),
   );
-  if (running && action !== 'download_as') return { job_id: running.job_id, duplicate: true };
+  const running = findRunning();
+  if (running) return { job_id: running.job_id, duplicate: true };
   if (filename) {
     media.filename = sanitizeFilename(filename);
     media.user_renamed = true;
@@ -225,13 +220,18 @@ export async function startMediaAction(media, { action, variantIndex, filename, 
   let savePath = null;
   if (action === 'download_as') {
     const variant = media.variants?.[media.selected || 0];
-    const ext = outputExtension(media, 'download', variant);
+    const ext = outputExtension(media, 'download', variant, state.settings);
     const dir = joinPath(await defaultDir(), sanitizeSubdir(state.settings.download_subdir || ''), media.subdir || '');
     const res = await native.request('choose_save_path', { initial_dir: dir, filename: `${media.filename || 'video'}.${ext}`, title: 'Save video as' }, 10 * 60_000);
     if (!res?.path) return { cancelled: true };
     savePath = res.path;
   }
   const request = await buildRequest(media, { action: action === 'download_as' ? 'download' : action, variantIndex: media.selected, filename: media.filename, savePath, section: part });
+  // Another action may have queued a job during the asynchronous lookups.
+  // Check again and reserve its name in the same turn as inserting the job.
+  const concurrent = findRunning();
+  if (concurrent) return { job_id: concurrent.job_id, duplicate: true };
+  if (!savePath) request.filename = freeName(request.output_dir, request.filename);
   const job = jobFromMedia(media, request, action, media.variants?.[media.selected || 0]);
   state.jobs.set(job.job_id, job);
   broadcast();
@@ -302,7 +302,7 @@ export async function startPlaylist(tabId, hash, { quality = null, indexes = nul
   for (const e of entries) {
     const mediaHash = `${pl.hash}_${e.index}`;
     if (queued.has(mediaHash)) continue;
-    const isYouTube = /(^|\.)youtube\.com$|youtu\.be$/i.test(hostnameOf(e.url));
+    const isYouTube = isYouTubePage(e.url);
     const request = {
       job_id: randomId('j_'),
       url: e.url,
@@ -321,8 +321,8 @@ export async function startPlaylist(tabId, hash, { quality = null, indexes = nul
       cookie_urls: [e.url, pl.page_url], // cookies are read when the download starts
       cookie_header: null,
       subtitles: s.subtitle_languages?.length ? s.subtitle_languages : [],
-      rate_limit: isYouTube && s.youtube_throttle ? '4M' : null,
       ...speedOptions(s),
+      ...extraOptions({ youtube: isYouTube, analysed: true }, s),
     };
     state.jobs.set(request.job_id, {
       job_id: request.job_id,
@@ -476,9 +476,9 @@ export async function resumeJob(jobId) {
   let tabOpen = false;
   if (job.tab_id != null) tabOpen = await chrome.tabs.get(job.tab_id).then(() => true, () => false);
   const media = tabOpen ? findMedia(job.tab_id, job.media_hash) : null;
-  if (media && !request.cookie_header) request.cookie_header = media.cookie_header || null;
+  if (media && media.url === request.url && !request.cookie_header) request.cookie_header = media.cookie_header || null;
   // A private window's cookies are only reachable through its tab.
-  request.cookies = job.incognito && !tabOpen ? [] : await cookiesFor([request.url, job.page_url], job.incognito, job.tab_id);
+  request.cookies = job.incognito && !tabOpen ? [] : await downloadCookies(request.url, job);
   if (state.jobs.get(jobId) !== job || !WAITING.has(job.status)) return; // removed meanwhile
   job.request = request;
   job.resume = true;
@@ -735,18 +735,14 @@ export async function retryCompleted(id) {
   const c = completedById(id);
   if (!c) return;
   const media = findMedia(c.tab_id, c.media_hash);
-  let request;
-  if (c.resumable && c.request?.url) {
-    // Continue from the partial files the helper kept: same job id and request, fresh cookies.
-    request = { ...c.request, job_id: c.job_id, cookie_header: media?.cookie_header || null };
-    request.cookies = await cookiesFor([request.url, c.page_url], c.incognito, c.tab_id);
-  } else if (media && !media.has_drm) {
-    request = await buildRequest(media, { action: c.action === 'download_as' ? 'download' : c.action, variantIndex: media.selected, filename: c.filename, section: c.request?.section });
-  } else {
-    request = { ...(c.request || {}), ...speedOptions(), ...extraOptions({ youtube: isYouTubePage(c.page_url), analysed: c.type === 'ytdlp' }), job_id: randomId('j_') };
-    request.cookies = await cookiesFor([request.url, c.page_url], c.incognito, c.tab_id);
-  }
-  if (!request.url) throw new Error('Nothing to retry.');
+  if (media?.has_drm) throw new Error('This media is DRM protected.');
+  if (!c.request?.url) throw new Error('Nothing to retry.');
+  // Preserve the original URL and format filter even if the picker changed
+  // or the site now lists fewer qualities. Resume also needs the same job ID.
+  const request = { ...c.request, job_id: c.resumable ? c.job_id : randomId('j_') };
+  if (!c.resumable) Object.assign(request, speedOptions(), extraOptions({ youtube: isYouTubePage(c.page_url), analysed: c.type === 'ytdlp' }));
+  request.cookies = await downloadCookies(request.url, c);
+  request.cookie_header = media?.url === request.url ? media.cookie_header || null : null;
   if (!completedById(id)) return; // already retried (double click)
   chrome.notifications.clear(`fail:${id}`);
   state.completed = state.completed.filter((x) => x.id !== id);
@@ -802,7 +798,7 @@ export async function redownloadHistory(entry) {
     save_path: null,
   };
   if (request.kind === 'live') request.kind = 'ytdlp';
-  request.cookies = await cookiesFor([url, entry.origin_url], false, -1);
+  request.cookies = await downloadCookies(url, { type: entry.media_type, page_url: entry.origin_url, incognito: false, tab_id: -1 });
   const job = {
     job_id: request.job_id,
     media_hash: null,

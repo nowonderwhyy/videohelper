@@ -4,8 +4,9 @@
 
 import { state, getTab, broadcast, sendPreview, readyPromise } from './state.js';
 import { native } from './native.js';
-import { isHlsMaster, parseHlsMaster, parseHlsMedia, parseDash, hlsVariants, dashVariants, probeVariants, pickVariant } from './manifests.js';
-import { hashString, hostnameOf } from '../lib/util.js';
+import { collectPageInfo, playerSourceLists, sourceHeight, urlHeight } from './sources.js';
+import { isHlsMaster, parseHlsMaster, parseHlsMedia, parseDash, hlsVariants, dashVariants, probeVariants, pickVariant, estimatedBytes } from './manifests.js';
+import { hashString, hostnameOf, canFindQualities, mediaHeaders } from '../lib/util.js';
 import { parseSmartnaming, findRule, applySmartnaming, sanitizeFilename, sanitizeSubdir, DEFAULT_SMARTNAMING_SOURCE } from '../lib/smartnaming.js';
 
 // ---- Classification -----------------------------------------------------------
@@ -132,7 +133,9 @@ function classify(details) {
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
   if (isBlockedHost(u.hostname)) return null;
   const ct = header(details, 'content-type').split(';')[0].trim().toLowerCase();
-  const path = decodeURIComponent(u.pathname).toLowerCase();
+  let path = u.pathname;
+  try { path = decodeURIComponent(path); } catch {} // A literal % should not break MIME detection.
+  path = path.toLowerCase();
   if (HLS_TYPES.has(ct) || path.endsWith('.m3u8') || path.endsWith('.m3u')) return { type: 'hls', ct };
   if (DASH_TYPES.has(ct) || path.endsWith('.mpd')) return { type: 'dash', ct };
   if (SEGMENT_TYPES.has(ct) || SEGMENT_EXT.test(path)) return null;
@@ -170,9 +173,21 @@ function normalizeHttpKey(url) {
   }
 }
 
-function stripQuery(url) {
-  const i = url.indexOf('?');
-  return i < 0 ? url : url.slice(0, i);
+// Some players serve both the master and every rendition from one endpoint.
+// Ignore LL-HLS reload controls for identity only, keeping the signed URL intact.
+function manifestKey(url) {
+  const u = new URL(url);
+  u.hash = '';
+  for (const name of ['_HLS_msn', '_HLS_part', '_HLS_skip']) u.searchParams.delete(name);
+  return u.href;
+}
+
+// Page-scoped and deliberately not in storage.session. Pending requests don't
+// survive service-worker restarts and a Set serialized by Chrome becomes {}.
+const detections = new WeakMap();
+function pageDetection(tab) {
+  if (!detections.has(tab)) detections.set(tab, { pending: new Set(), fetches: new Map() });
+  return detections.get(tab);
 }
 
 async function onResponse(details) {
@@ -197,6 +212,7 @@ async function onResponse(details) {
 
   const base = {
     tab_id: details.tabId,
+    frame_id: details.frameId || 0,
     page_url: tab.url,
     frame_url: details.documentUrl || details.initiator || null,
     headers: {
@@ -209,7 +225,9 @@ async function onResponse(details) {
   };
 
   if (c.type === 'http') {
-    if (underManifestDir(tab, details.url)) return; // a segment of a stream we already list
+    base.direct_file = ['media', 'main_frame', 'sub_frame'].includes(details.type) &&
+      !/\/(?:init|(?:seg(?:ment)?|frag(?:ment)?|chunk)[-_]?\d+)[-_.]/i.test(new URL(details.url).pathname);
+    if (!base.direct_file && underManifestDir(tab, details.url)) return;
     return addHttpMedia(tab, details, c, base);
   }
   registerManifestDir(tab, details.url);
@@ -217,8 +235,8 @@ async function onResponse(details) {
   if (c.type === 'dash') return addDashMedia(tab, details.url, base);
 }
 
-// Segments of HLS/DASH streams are often plain .mp4/.m4v files. Anything below the folder of a
-// detected manifest is treated as a segment, not as a separate video.
+// Segments are often .mp4/.m4v requests under a manifest directory. The
+// browser can also load a separate, complete video from that same directory.
 function dirOf(url) {
   try {
     const u = new URL(url);
@@ -238,8 +256,9 @@ function registerManifestDir(tab, url) {
   tab.manifestDirs.push(dir);
   let changed = false;
   for (const [hash, m] of tab.media) {
-    if (m.type === 'http' && m.url.startsWith(dir)) {
+    if (m.type === 'http' && !m.direct_file && m.url.startsWith(dir)) {
       tab.media.delete(hash);
+      state.previews.delete(hash);
       changed = true;
     }
   }
@@ -250,17 +269,25 @@ function underManifestDir(tab, url) {
   return (tab.manifestDirs || []).some((d) => url.startsWith(d));
 }
 
+function httpHash(tab, frameId, url) {
+  return hashString(`${tab.id}|http|${frameId}|${normalizeHttpKey(url)}`);
+}
+
 function addHttpMedia(tab, details, c, base) {
   const size = totalSize(details);
   const minBytes = (state.settings.min_file_size_kb || 0) * 1024;
   if (size != null && size < minBytes) return;
-  const key = normalizeHttpKey(details.url);
-  const hash = hashString(`${tab.id}|http|${key}`);
-  const existing = tab.media.get(hash);
+  const hash = httpHash(tab, base.frame_id, details.url);
+  const existing = tab.media.get(hash) || [...tab.media.values()].find(m =>
+    m.type === 'http' && m.frame_id === base.frame_id && m.variants.some(v => v.url === details.url));
   if (existing) {
-    if (size && !existing.size) {
-      existing.size = size;
-      existing.variants[0].size = size;
+    if (base.direct_file) existing.direct_file = true;
+    const variant = existing.variants.find(v => v.url === details.url) ||
+      existing.variants.find(v => v.url === existing.url);
+    if (variant && variant.url !== existing.url && !variant.playing) scheduleEnrich(tab.id);
+    if (size && variant && !variant.size) {
+      variant.size = size;
+      existing.size = existing.variants[existing.selected]?.size || null;
       broadcast();
     }
     return;
@@ -274,19 +301,18 @@ function addHttpMedia(tab, details, c, base) {
     extension: c.ext,
     size,
     audio_source: audio,
-    variants: [{ label: c.ext, height: null, size, format: null, demuxer: c.ext, audio_only: audio }],
+    variants: [{ label: c.ext, url: details.url, extension: c.ext, height: null, size, format: null, demuxer: c.ext, audio_only: audio }],
   });
   addMedia(tab, media);
 }
 
-const inflight = new Map(); // url -> promise
-
-async function fetchManifest(url, base) {
+async function fetchManifest(url, base, detection) {
+  const inflight = detection.fetches;
   if (inflight.has(url)) return inflight.get(url);
   const p = (async () => {
     const ruleId = await addHeaderRule(url, base.headers);
     try {
-      const res = await fetch(url, { credentials: 'include', cache: 'no-store' });
+      const res = await fetch(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(12_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
       return { text, finalUrl: res.url || url };
@@ -295,7 +321,8 @@ async function fetchManifest(url, base) {
     }
   })();
   inflight.set(url, p);
-  p.finally(() => setTimeout(() => inflight.delete(url), 2000));
+  const expire = () => setTimeout(() => inflight.delete(url), 2000);
+  p.then(expire, expire); // finally() would leave an unhandled rejection on a 403.
   return p;
 }
 
@@ -316,7 +343,10 @@ async function addHeaderRule(url, headers) {
         id,
         priority: 1,
         action: { type: 'modifyHeaders', requestHeaders },
-        condition: { requestDomains: [host], tabIds: [chrome.tabs.TAB_ID_NONE], resourceTypes: ['xmlhttprequest', 'other'] },
+        condition: {
+          requestDomains: [host], tabIds: [chrome.tabs.TAB_ID_NONE], resourceTypes: ['xmlhttprequest', 'other'],
+          urlFilter: `|${stripHash(url)}|`, isUrlFilterCaseSensitive: true,
+        },
       }],
     });
     return id;
@@ -327,14 +357,13 @@ async function addHeaderRule(url, headers) {
 }
 
 function isChildOfMaster(tab, url) {
-  return tab.children.has(url) || tab.children.has(stripQuery(url));
+  return tab.children.has(manifestKey(url));
 }
 
 function markChildren(tab, urls) {
   for (const u of urls) {
     if (!u) continue;
-    tab.children.add(u);
-    tab.children.add(stripQuery(u));
+    tab.children.add(manifestKey(u));
     registerManifestDir(tab, u);
   }
   // Remove media entries already added for those child playlists.
@@ -350,35 +379,42 @@ function markChildren(tab, urls) {
 
 async function addHlsMedia(tab, url, base) {
   if (isChildOfMaster(tab, url)) return;
-  const hash = hashString(`${tab.id}|hls|${stripQuery(url)}`);
-  if (tab.media.has(hash) || tab.pendingManifests?.has(hash)) return;
-  tab.pendingManifests ??= new Set();
-  tab.pendingManifests.add(hash);
+  const hash = hashString(`${tab.id}|hls|${manifestKey(url)}`);
+  const detection = pageDetection(tab);
+  if (tab.media.has(hash) || detection.pending.has(hash)) return;
+  detection.pending.add(hash);
   try {
     let text, finalUrl;
     try {
-      ({ text, finalUrl } = await fetchManifest(url, base));
+      ({ text, finalUrl } = await fetchManifest(url, base, detection));
     } catch (e) {
       // Can't read it from here (403, tokens...). Still list it: yt-dlp may manage with cookies/headers.
       await new Promise((r) => setTimeout(r, 1500));
-      if (isChildOfMaster(tab, url)) return;
+      if (detections.get(tab) !== detection || isChildOfMaster(tab, url)) return;
       addMedia(tab, newMedia(hash, { ...base, type: 'hls', url, variants: [{ label: 'hls', format: null, demuxer: 'hls' }], manifest_error: String(e.message || e) }));
       return;
     }
-    if (!text.trim().startsWith('#EXTM3U')) return;
+    if (detections.get(tab) !== detection || !text.trim().startsWith('#EXTM3U')) return;
     if (isHlsMaster(text)) {
       const master = parseHlsMaster(text, finalUrl);
       markChildren(tab, [...master.variants.map((v) => v.url), ...master.audio.map((a) => a.url), ...master.subtitles.map((s) => s.url)]);
       let info = { duration: 0, live: false, drm: master.drm };
-      const probeVariant = master.variants[0];
+      const variants = hlsVariants(master);
+      const probeVariant = variants[pickVariant(variants, state.settings.preferred_quality)];
       if (probeVariant) {
         try {
-          const child = await fetchManifest(probeVariant.url, base);
-          info = parseHlsMedia(child.text);
-          info.drm = info.drm || master.drm;
+          const headers = mediaHeaders(base.headers, url, probeVariant.url);
+          const child = await fetchManifest(probeVariant.url, { headers }, detection);
+          if (child.text.trim().startsWith('#EXTM3U')) {
+            info = parseHlsMedia(child.text);
+            info.drm = info.drm || master.drm;
+          }
         } catch {}
       }
-      const variants = hlsVariants(master, info.live ? 0 : info.duration);
+      if (detections.get(tab) !== detection) return;
+      if (!info.live && info.duration) {
+        for (const v of variants) v.size = estimatedBytes(info.duration, v.bandwidth);
+      }
       if (!variants.length) return;
       const subtitles = [...new Set(master.subtitles.map((s) => s.language).filter(Boolean))];
       addMedia(tab, newMedia(hash, {
@@ -399,7 +435,7 @@ async function addHlsMedia(tab, url, base) {
       if (!info.live && info.duration < 2) return;
       // Give a master playlist that is still being fetched a moment to claim this one.
       await new Promise((r) => setTimeout(r, 1500));
-      if (isChildOfMaster(tab, url) || isChildOfMaster(tab, finalUrl)) return;
+      if (detections.get(tab) !== detection || isChildOfMaster(tab, url) || isChildOfMaster(tab, finalUrl)) return;
       // A master playlist referencing this one may arrive later; markChildren will clean up.
       addMedia(tab, newMedia(hash, {
         ...base,
@@ -412,24 +448,25 @@ async function addHlsMedia(tab, url, base) {
       }));
     }
   } finally {
-    tab.pendingManifests?.delete(hash);
+    detection.pending.delete(hash);
   }
 }
 
 async function addDashMedia(tab, url, base) {
-  const hash = hashString(`${tab.id}|dash|${stripQuery(url)}`);
-  if (tab.media.has(hash) || tab.pendingManifests?.has(hash)) return;
-  tab.pendingManifests ??= new Set();
-  tab.pendingManifests.add(hash);
+  const hash = hashString(`${tab.id}|dash|${manifestKey(url)}`);
+  const detection = pageDetection(tab);
+  if (tab.media.has(hash) || detection.pending.has(hash)) return;
+  detection.pending.add(hash);
   try {
     let text;
     try {
-      ({ text } = await fetchManifest(url, base));
+      ({ text } = await fetchManifest(url, base, detection));
     } catch (e) {
+      if (detections.get(tab) !== detection) return;
       addMedia(tab, newMedia(hash, { ...base, type: 'dash', url, variants: [{ label: 'mpd', format: null, demuxer: 'dash' }], manifest_error: String(e.message || e) }));
       return;
     }
-    if (!/<MPD\b/i.test(text)) return;
+    if (detections.get(tab) !== detection) return;
     const dash = parseDash(text);
     const variants = dashVariants(dash);
     if (!variants.length) return;
@@ -446,7 +483,7 @@ async function addDashMedia(tab, url, base) {
       variants,
     }));
   } finally {
-    tab.pendingManifests?.delete(hash);
+    detection.pending.delete(hash);
   }
 }
 
@@ -501,21 +538,52 @@ export function scheduleProbe(tabId, url, { force = false, refresh = false } = {
   );
 }
 
-export async function probePage(tabId, url, { force = false, refresh = false } = {}) {
+// Manual second pass for a limited quality list. Only ask yt-dlp about the
+// page if the player itself didn't supply any additional files.
+export async function findQualities(tabId) {
+  const tab = state.tabs.get(tabId);
+  if (!tab || !/^https?:/i.test(tab.url) || tab.probe?.status === 'running') return;
+  const detection = pageDetection(tab);
+  const targets = [...tab.media.values()].filter(m => canFindQualities(m, state.settings.preferred_quality));
+  if (!targets.length) return;
+  const before = new Map(targets.map(m => [m, new Set(m.variants.map(v => v.height))]));
+  await enrichTab(tabId, { checkPlayers: true });
+  if (detections.get(tab) !== detection) return;
+  if (targets.some(m => !m.has_drm && m.variants.length > 1 &&
+      m.variants.some(v => !v.playing && v.height && !before.get(m).has(v.height)))) {
+    return 'More qualities are available in the picker.';
+  }
+  if (targets.every(m => m.has_drm)) return 'This player uses protected media.';
+  return probePage(tabId, tab.url, { force: true, refresh: true, qualityTargets: targets });
+}
+
+export async function probePage(tabId, url, { force = false, refresh = false, qualityTargets = null } = {}) {
   const tab = getTab(tabId);
   if (!force && tab.probe && tab.probe.url === url && tab.probe.status !== 'error') return;
-  tab.probe = { url, status: 'running', error: null };
+  const probe = tab.probe = { url, status: 'running', error: null };
   broadcast();
   try {
     const cookies = await cookiesFor([url], tab.incognito, tabId);
     const result = await native.request('probe', { url, cookies, refresh, headers: { 'User-Agent': navigator.userAgent, Referer: url } }, 120_000);
     // The user may have navigated away while we were waiting.
-    if (tab.url && stripHash(tab.url) !== stripHash(url)) return;
-    tab.probe = { url, status: 'done', error: null };
+    if (tab.probe !== probe || (tab.url && stripHash(tab.url) !== stripHash(url))) return;
+    probe.status = 'done';
+    if (qualityTargets) {
+      const choices = probeVariants(result);
+      const improves = qualityTargets.some(m => !m.has_drm && !m.dismissed && tab.media.has(m.hash) &&
+        choices.some(v => v.height && !m.variants.some(current => current.height === v.height)));
+      if (result.has_drm || !improves) {
+        broadcast();
+        return 'No extra qualities found. Try switching quality in the player.';
+      }
+    }
     addProbeMedia(tab, url, result);
+    if (qualityTargets) return 'Found more qualities in the page analysis.';
   } catch (e) {
+    if (tab.probe !== probe) return;
     tab.probe = { url, status: 'error', error: String(e.message || e) };
     broadcast();
+    if (qualityTargets) return 'Page scan failed. Try switching quality in the player.';
   }
 }
 
@@ -549,7 +617,7 @@ function addProbeMedia(tab, url, result, { fromLink = false } = {}) {
   if (prev) {
     const label = prev.variants[prev.selected]?.label;
     const same = variants.findIndex((v) => v.label === label);
-    if (same >= 0) media.selected = same;
+    if (prev.user_selected && same >= 0) Object.assign(media, { selected: same, user_selected: true });
     if (prev.user_renamed) Object.assign(media, { filename: prev.filename, user_renamed: true });
     media.dismissed = !fromLink && !!prev.dismissed; // pasting a link again shows it again
     media.discovered_at = prev.discovered_at;
@@ -699,6 +767,7 @@ export async function cookiesFor(urls, incognito, tabId) {
       const stores = await chrome.cookies.getAllCookieStores();
       storeId = stores.find((s) => s.tabIds.includes(tabId))?.id;
     } catch {}
+    if (storeId == null) return []; // Never use the regular cookie store for a closed private tab.
   }
   const seen = new Set();
   const out = [];
@@ -770,43 +839,105 @@ const enrichTimers = new Map();
 
 function scheduleEnrich(tabId) {
   clearTimeout(enrichTimers.get(tabId));
-  enrichTimers.set(tabId, setTimeout(() => enrichTab(tabId).catch(() => {}), 400));
+  enrichTimers.set(tabId, setTimeout(() => {
+    enrichTimers.delete(tabId);
+    enrichTab(tabId).catch(() => {});
+  }, 400));
 }
 
-// Runs inside the page.
-function collectPageInfo(selectors) {
-  const meta = (sel) => document.querySelector(sel)?.getAttribute('content') || null;
-  const abs = (u) => {
-    try {
-      return u ? new URL(u, location.href).href : null;
-    } catch {
-      return null;
-    }
-  };
-  const sel = {};
-  for (const s of selectors || []) {
-    try {
-      sel[s] = document.querySelector(s)?.textContent?.trim().replace(/\s+/g, ' ').slice(0, 300) || null;
-    } catch {
-      sel[s] = null;
+// A second player can start using a file that was previously just an
+// alternative. Give it a separate card before updating either player's list.
+function separatePlayers(tab, frameId, players) {
+  const active = new Set(players.map(p => stripHash(p.current)));
+  if (active.size < 2) return;
+  for (const m of tab.media.values()) {
+    if (m.type !== 'http' || m.frame_id !== frameId || m.variants.length < 2 || !active.has(stripHash(m.url))) continue;
+    for (const v of m.variants) {
+      if (!active.has(v.url) || v.url === m.url) continue;
+      const hash = httpHash(tab, frameId, v.url);
+      if (tab.media.has(hash)) continue;
+      tab.media.set(hash, newMedia(hash, {
+        tab_id: tab.id, frame_id: frameId, frame_url: m.frame_url, page_url: m.page_url, incognito: tab.incognito,
+        url: v.url, extension: v.extension, size: v.size, direct_file: true, has_drm: m.has_drm,
+        headers: mediaHeaders(m.headers, m.url, v.url), variants: [{ ...v, playing: true }],
+      }));
     }
   }
-  return {
-    title: document.title,
-    og_title: meta('meta[property="og:title"]'),
-    og_image: abs(meta('meta[property="og:image"]') || meta('meta[name="twitter:image"]') || meta('meta[property="og:image:url"]')),
-    posters: [...document.querySelectorAll('video[poster]')].map((v) => abs(v.getAttribute('poster'))).filter(Boolean).slice(0, 5),
-    icon: abs(document.querySelector('link[rel~="icon"]')?.getAttribute('href')),
-    selectors: sel,
-    videos: document.querySelectorAll('video').length,
-  };
 }
 
-async function enrichTab(tabId) {
+// Anchor declarations to a file actually observed in this frame. Never infer
+// sibling URLs by rewriting quality tokens, or combine unrelated players.
+function matchPlayer(tab, frameId, player, active, apiList) {
+  const current = stripHash(player.current);
+  if (!/^https?:/i.test(current)) return;
+  const videos = [...tab.media.values()].filter(m => m.type === 'http' && !m.audio_source &&
+    (m.frame_id || 0) === frameId && m.page_url === tab.url);
+  const media = videos.find(m => stripHash(m.url) === current) ||
+    videos.find(m => m.variants.some(v => v.url === current));
+  if (!media) return;
+  media.direct_file = true;
+  if (player.protected) {
+    media.has_drm = true;
+    return;
+  }
+  if (media.has_drm) return;
+  const prior = media.variants[media.selected];
+  const previous = new Map(media.variants.map(v => [stripHash(v.url || media.url), v]));
+  // Rebuild declarations on each pass so a refreshed signature replaces its
+  // expired URL. Keep manual API results during ordinary DOM-only scans.
+  const variants = new Map([...previous].filter(([url, v]) =>
+    url === current || (!active.has(url) && (url === stripHash(media.url) || (v.from_api && !apiList)))));
+  const declared = [...player.sources, ...(apiList || [])];
+  for (const [index, source] of declared.entries()) {
+    if (typeof source?.url !== 'string' || source.url.length > 8192 || typeof source.type !== 'string') continue;
+    const url = stripHash(source.url);
+    if (url !== current && active.has(url)) continue;
+    const mime = source.type.includes('/') ? source.type.slice(0, 80) : '';
+    const c = classify({ url, responseHeaders: [{ name: 'content-type', value: mime }] });
+    if (c?.type !== 'http' || AUDIO_EXT.has(c.ext) || c.ct.startsWith('audio/')) continue;
+    const u = new URL(url);
+    if (u.username || u.password || (current.startsWith('https:') && u.protocol !== 'https:')) continue;
+    const height = sourceHeight(source.labels) || urlHeight(url);
+    if (!height && !variants.has(url)) continue;
+    const variant = previous.get(url) || variants.get(url) || { url, extension: c.ext, demuxer: c.ext, size: null, format: null };
+    if (index >= player.sources.length && !variants.has(url)) variant.from_api = true;
+    else if (index < player.sources.length) delete variant.from_api;
+    if (height) variant.height = height;
+    variants.set(url, variant);
+  }
+  const playing = variants.get(current);
+  if (!playing) return;
+  playing.height = player.height || playing.height || urlHeight(current);
+  playing.width = player.width || null;
+  if (player.duration) media.duration = player.duration;
+  for (const [url, v] of variants) {
+    v.playing = url === current;
+    v.label = v.height ? `${v.height}p` : v.demuxer;
+    // A player may have already fetched more than one of its sources.
+    const duplicate = videos.find(m => m !== media && stripHash(m.url) === url && m.variants.length === 1);
+    if (duplicate && !duplicate.has_drm) {
+      v.size ??= duplicate.size;
+      tab.media.delete(duplicate.hash);
+      state.previews.delete(duplicate.hash);
+    }
+  }
+  media.variants = [...variants.values()].sort((a, b) => (b.height || 0) - (a.height || 0));
+  let manual = media.user_selected ? media.variants.indexOf(prior) : -1;
+  if (media.user_selected && manual < 0 && prior?.height) {
+    manual = media.variants.findIndex(v => v.height === prior.height && v.extension === prior.extension);
+  }
+  media.user_selected = manual >= 0;
+  media.selected = manual >= 0 ? manual : pickVariant(media.variants, state.settings.preferred_quality);
+  media.size = media.variants[media.selected]?.size || null;
+}
+
+export async function enrichTab(tabId, { checkPlayers = false } = {}) {
   const tab = state.tabs.get(tabId);
   if (!tab || !tab.media.size) return;
+  const detection = pageDetection(tab);
   try {
     const t = await chrome.tabs.get(tabId);
+    if (detections.get(tab) !== detection) return;
     tab.url = t.url || tab.url;
     tab.title = t.title || tab.title;
     tab.favicon_url = t.favIconUrl || tab.favicon_url;
@@ -819,11 +950,51 @@ async function enrichTab(tabId) {
     if (rule.selector) selectors.push(rule.selector);
   }
   try {
-    const [res] = await chrome.scripting.executeScript({ target: { tabId }, func: collectPageInfo, args: [selectors] });
-    if (res?.result) tab.page = res.result;
+    const direct = [...tab.media.values()].filter(m => m.type === 'http' && !m.audio_source && !m.dismissed);
+    const frameIds = [...new Set([0, ...direct.map(m => m.frame_id || 0)])];
+    const read = ids => chrome.scripting.executeScript({
+      target: { tabId, frameIds: ids }, func: collectPageInfo, args: [selectors, !!direct.length],
+    });
+    let results;
+    try {
+      results = await read(frameIds);
+    } catch (err) {
+      if (frameIds.length === 1) throw err;
+      results = await read([0]); // A removed or restricted iframe must not break the top frame.
+    }
+    if (detections.get(tab) !== detection) return;
+    // Data from a page script is untrusted. Only use lists containing the
+    // exact currentSrc read separately in the same isolated document.
+    const lists = new Map();
+    if (checkPlayers && direct.length) {
+      const documentIds = results.filter(r => r.result?.players?.length && r.documentId).map(r => r.documentId);
+      if (documentIds.length) {
+        const apis = await chrome.scripting.executeScript({
+          target: { tabId, documentIds }, world: 'MAIN', func: playerSourceLists,
+        }).catch(() => []);
+        if (detections.get(tab) !== detection) return;
+        for (const r of apis) if (Array.isArray(r.result)) lists.set(r.documentId, r.result.slice(0, 24));
+      }
+    }
+    // Another active player is never an alternate for this one, even if a
+    // source list happens to name its file. Decide this before merging cards.
+    const active = new Set(results.flatMap(r => (r.result?.players || []).map(p => stripHash(p.current))));
+    for (const m of tab.media.values()) if (m.has_drm) active.add(stripHash(m.url));
+    for (const { frameId, documentId, result } of results) {
+      if (!result) continue;
+      const { players, ...info } = result;
+      if (!frameId) tab.page = info;
+      if (players?.length > 1) separatePlayers(tab, frameId, players);
+      for (const player of players || []) {
+        const apiList = lists.get(documentId)?.find(list => Array.isArray(list) && list.length <= 32 &&
+          list.some(s => s?.url === player.current));
+        matchPlayer(tab, frameId, player, active, apiList);
+      }
+    }
   } catch {
     // Restricted page (chrome://, web store, PDF viewer...)
   }
+  if (detections.get(tab) !== detection) return;
   const page = tab.page || {};
   const sniffed = [...tab.media.values()].filter((m) => m.type !== 'ytdlp');
   for (const m of tab.media.values()) {
@@ -875,7 +1046,8 @@ async function makePreview(media) {
   }
   try {
     const cookies = await cookiesFor([url], media.incognito, media.tab_id);
-    const res = await native.request('preview', { url, kind, headers: media.headers, cookies, duration: media.duration || null }, 60_000);
+    const headers = mediaHeaders(media.headers, media.url, url);
+    const res = await native.request('preview', { url, kind, headers, cookies, duration: media.duration || null }, 60_000);
     if (!res?.data) throw new Error('empty preview');
     const dataUrl = `data:${res.mime};base64,${res.data}`;
     const prev = state.previews.get(media.hash) || {};
@@ -891,6 +1063,11 @@ async function makePreview(media) {
 export function clearTab(tabId, { keepProbe = false } = {}) {
   const tab = state.tabs.get(tabId);
   if (!tab) return;
+  detections.delete(tab);
+  clearTimeout(enrichTimers.get(tabId));
+  enrichTimers.delete(tabId);
+  clearTimeout(probeTimers.get(tabId));
+  probeTimers.delete(tabId);
   // Links pasted in the panel stay until removed: they don't belong to the page.
   const links = [...tab.media.values()].filter((m) => m.from_link);
   for (const h of tab.media.keys()) state.previews.delete(h);
@@ -912,6 +1089,9 @@ export function onTabUrlChanged(tabId, url, { spa = false } = {}) {
   if (spa) {
     // Single-page navigation: drop site-probe results and media of the old page URL.
     if (stripHash(prev) !== stripHash(url)) {
+      detections.delete(tab);
+      clearTimeout(probeTimers.get(tabId));
+      probeTimers.delete(tabId);
       for (const [h, m] of tab.media) if (m.type === 'ytdlp' && !m.from_link) tab.media.delete(h);
       tab.probe = null;
       // The playlist stays while the tab plays its videos.
