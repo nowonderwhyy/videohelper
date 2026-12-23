@@ -35,7 +35,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-HOST_VERSION = "1.1.0"
+HOST_VERSION = "1.2.0"
 HERE = Path(__file__).resolve().parent
 # The browser channel. main() points sys.stdout elsewhere so that nothing else
 # (for example yt-dlp running inside this process) can write into it.
@@ -823,27 +823,93 @@ def ytdlp_base_args(url: str | None = None, ip_policy: bool = True) -> list[str]
     return args
 
 
-def ffmpeg_header_args(headers: dict | None, cookie_header: str | None, cookies=None) -> list[str]:
-    headers = dict(headers or {})
-    ua = None
+def _http_origin(url: str) -> str | None:
+    try:
+        p = urllib.parse.urlsplit(url)
+        if (p.scheme not in ("http", "https") or not p.hostname or p.username is not None
+                or re.search(r"[;\\\s\x00-\x1f]", p.netloc)):
+            return None
+        host = f"[{p.hostname}]" if ":" in p.hostname else p.hostname
+        if p.port is not None and p.port != (443 if p.scheme == "https" else 80):
+            host += f":{p.port}"
+        return f"{p.scheme}://{host}"
+    except (TypeError, ValueError):
+        return None
+
+
+def _ffmpeg_cookies(spec: dict, url: str, origin: str) -> list[str]:
+    """Select only cookies valid for this input. Never flatten a page's entire jar."""
+    target = urllib.parse.urlsplit(url)
+    host, path = target.hostname, target.path or "/"
+    cookies = spec.get("cookies") or []
+    if not cookies and url == spec.get("url") and spec.get("cookie_header"):
+        # A raw Cookie field has no scope information. Keep the exact input path.
+        for pair in spec["cookie_header"].split(";"):
+            name, sep, value = pair.strip().partition("=")
+            if sep:
+                cookies.append(dict(name=name, value=value, domain=host, path=path))
+    result = []
+    authority = origin.split("://", 1)[1]
+    for c in cookies:
+        if not isinstance(c, dict) or not isinstance(c.get("domain"), str):
+            continue
+        domain = c["domain"].lower().removeprefix(".")
+        if host != domain and (c.get("hostOnly", True) or not domain or not host.endswith("." + domain)
+                               or re.fullmatch(r"[\d.]+", host)):
+            continue
+        scope = c.get("path") or "/"
+        if not isinstance(scope, str) or not scope.startswith("/"):
+            continue
+        if path != scope and not path.startswith(scope if scope.endswith("/") else scope + "/"):
+            continue
+        expiry = c.get("expirationDate") or 0  # the extension uses 0 for session cookies
+        if not isinstance(expiry, (int, float)) or not math.isfinite(expiry) or (expiry and expiry <= time.time()):
+            continue
+        if c.get("secure") and target.scheme != "https":
+            continue
+        name, value = c.get("name"), c.get("value")
+        if not isinstance(name, str) or not isinstance(value, str) or not name:
+            continue
+        if re.search(r"[=\s;]", name) or re.search(r"[;\x00-\x1f\x7f]", name + value + scope):
+            continue
+        # FFmpeg also checks these attributes on subsequent requests. Its HTTP
+        # implementation includes a non-default port when comparing the host.
+        entry = f"{name}={value}; Domain={authority}; Path={scope};"
+        result.append(entry + (" Secure;" if target.scheme == "https" else ""))
+    return result
+
+
+def ffmpeg_header_args(spec: dict, url: str) -> list[str]:
+    origin = _http_origin(url)
+    if not origin:
+        return []
+    same_origin = origin == _http_origin(spec.get("url"))
+    args = []
     lines = []
-    for k, v in headers.items():
-        if not v:
+    for k, v in (spec.get("headers") or {}).items():
+        if not isinstance(v, str) or not v or re.search(r"[\r\n\x00]", k + v):
             continue
-        if k.lower() == "user-agent":
-            ua = v
+        key = k.lower()
+        if key == "user-agent":
+            args += ["-user_agent", v]
             continue
-        if k.lower() in ("cookie", "range", "content-length", "host"):
+        if key in ("cookie", "range", "content-length", "host"):
+            continue
+        if key == "referer":
+            ref = _http_origin(v)
+            if not ref or (ref.startswith("https:") and origin.startswith("http:")):
+                continue
+            v = v.partition("#")[0] if same_origin and ref == origin else ref + "/"
+        elif key == "origin" and v != "null":
+            v = _http_origin(v)
+            if not v:
+                continue
+        elif not same_origin and key != "origin":
             continue
         lines.append(f"{k}: {v}")
-    ck = cookie_header
-    if not ck and cookies:
-        ck = "; ".join(f"{c.get('name')}={c.get('value')}" for c in cookies if c.get("name"))
-    if ck:
-        lines.append(f"Cookie: {ck}")
-    args = []
-    if ua:
-        args += ["-user_agent", ua]
+    cookies = _ffmpeg_cookies(spec, url, origin)
+    if cookies:
+        args += ["-cookies", "\n".join(cookies)]
     if lines:
         args += ["-headers", "\r\n".join(lines) + "\r\n"]
     return args
@@ -898,6 +964,8 @@ def unique_path(path: Path) -> Path:
 
 ERROR_MAP = [
     (re.compile(r"drm", re.I), "This video is DRM protected and can't be downloaded."),
+    (re.compile(r"fragment \d+ not found, unable to continue", re.I),
+     "A segment of this video is missing. Retry the download or reload the page for a fresh link."),
     (re.compile(r"HTTP Error 403|403: Forbidden|Server returned 403", re.I),
      "HTTP Error 403: Forbidden — the server refused the request. The link may have expired; reload the page and try again."),
     (re.compile(r"HTTP Error 404|404: Not Found|Server returned 404", re.I), "HTTP Error 404: Not Found — the media no longer exists at this address."),
@@ -1059,16 +1127,34 @@ def remove_job_dirs(job_id, out_dir: Path | None = None):
         _rmdir_if_empty(parent)
 
 
-def fix_fragment_state(folder: Path):
+def reset_stream_checkpoint(marker: Path):
+    """Restart the untrustworthy stream only, retaining finished tracks and loose fragments."""
+    marker.with_suffix(".part").unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
+    log.info("reset a damaged stream checkpoint")
+
+
+def fix_fragment_state(folder: Path, stem: str):
     """A stream download stopped right after adding a piece to its .part file but before noting
     it in the .ytdl file would add that piece twice when it continues. If the next piece is
     already at the end of the .part file, note it as done."""
     for ytdl in folder.glob("*.ytdl"):
+        if not ytdl.name.startswith(stem + "."):
+            continue
         try:
             data = json.loads(ytdl.read_text(encoding="utf-8"))
             current = data["downloader"]["current_fragment"]
+            index = int(current["index"])
+            if index < 0:
+                raise ValueError("invalid fragment index")
+        except (ValueError, KeyError, TypeError, OverflowError):
+            # Pause can interrupt a checkpoint rewrite. yt-dlp starts at segment 1
+            # with a corrupt marker, but may still append to the existing .part.
+            reset_stream_checkpoint(ytdl)
+            continue
+        try:
             part = ytdl.with_suffix(".part")
-            piece = Path(f"{part}-Frag{int(current['index']) + 1}")
+            piece = Path(f"{part}-Frag{index + 1}")
             size = piece.stat().st_size
             if not 0 < size <= part.stat().st_size:
                 continue
@@ -1076,11 +1162,11 @@ def fix_fragment_state(folder: Path):
                 f.seek(-size, os.SEEK_END)
                 if f.read(size) != piece.read_bytes():
                     continue
-            current["index"] = int(current["index"]) + 1
+            current["index"] = index + 1
             ytdl.write_text(json.dumps(data), encoding="utf-8")
             piece.unlink()
             log.info("fixed the state of a stopped stream download")
-        except (OSError, ValueError, KeyError, TypeError):
+        except OSError:
             continue
 
 
@@ -1438,6 +1524,17 @@ class YtdlpJob(Job):
         s = self.spec
         args = ytdlp_base_args(s.get("url"))
         args += ["--newline", "--progress", "--no-mtime", "--no-simulate"]
+        # A VOD with a missing segment is incomplete. Fail after yt-dlp's retries so
+        # Retry can resume it instead of reporting a successful file with gaps.
+        args += ["--abort-on-unavailable-fragments"]
+        if not s.get("rate_limit"):
+            # Each fragment starts a new read buffer. Amortize small reads and avoid
+            # formatting a progress line on every block (the UI updates every 250 ms).
+            # Capped transfers keep the default reads and timing for yt-dlp's limiter.
+            args += ["--buffer-size", "64K"]
+            version = re.match(r"(\d+)\.(\d+)\.(\d+)", tool_versions()[0] or "")
+            if version and tuple(map(int, version.groups())) >= (2024, 4, 9):
+                args += ["--progress-delta", "0.125"]
         args += ["--progress-template",
                  "download:VHPROG %(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|"
                  "%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|"
@@ -1478,7 +1575,7 @@ class YtdlpJob(Job):
                 args += ["--sub-langs", ",".join(subs), "--embed-subs"]
 
         conns = self.connections()
-        if conns > 1:
+        if conns > 1 and not s.get("rate_limit"):
             args += ["-N", str(conns)]  # HLS/DASH: download this many pieces at once
         if self.use_aria2c:
             # Single files over http(s): aria2c fetches 1 MB chunks over several connections at once.
@@ -1486,7 +1583,7 @@ class YtdlpJob(Job):
             # --auto-save-interval: note progress every second (not 10), so Pause loses little.
             args += ["--downloader", f"http:{ARIA2C}",
                      "--downloader-args", f"aria2c:-x{conns} -s{conns} -k1M --max-tries=5 --retry-wait=1 --auto-save-interval=1"]
-        args += self.extras_args(audio_only, audio_format)  # download part, file details, speed limit (after -N)
+        args += self.extras_args(audio_only, audio_format)  # download part, file details, speed limit
 
         cookie_file = write_cookie_file(s.get("cookies"), self.workdir) if self.use_cookies else None
         headers = dict(s.get("headers") or {})
@@ -1631,7 +1728,7 @@ class YtdlpJob(Job):
         self.use_aria2c = bool(state.get("aria2c") and ARIA2C)
         if state.get("aria2c") and not ARIA2C:
             self._drop_http_partials()
-        fix_fragment_state(self.datadir)
+        fix_fragment_state(self.datadir, self.stem)
         log.info("job %s: continuing a paused download", self.id)
         self._save_state()
 
@@ -1653,6 +1750,13 @@ class YtdlpJob(Job):
                     p.unlink()
                 except OSError:
                     pass
+
+    def _reset_failed_stream_writes(self):
+        # An unavailable fragment can close yt-dlp's output while another worker is
+        # writing. Its .ytdl index can then count unwritten segments.
+        for marker in self.datadir.glob("*.ytdl"):
+            if marker.name.startswith(self.stem + "."):
+                reset_stream_checkpoint(marker)
 
     def _keep_for_retry(self) -> bool:
         """After a failure while downloading (network error, expired link…) keep what was downloaded
@@ -1762,12 +1866,17 @@ class YtdlpJob(Job):
                 final_path = line[7:].strip()
             elif line.strip():
                 self.stderr_tail.append(line)
+        proc.stdout.close()
         proc.wait()
         t_err.join(timeout=5)
         forget(proc)
 
         if self.cancelled.is_set():
             return "cancelled"
+        if proc.returncode and any(re.search(r"ERROR: (?:write to|flush of|I/O operation on) closed file", ln)
+                                   for ln in self.stderr_tail):
+            self._reset_failed_stream_writes()
+            self.stderr_tail.append("ERROR: A segment could not be saved. Retry to download the incomplete stream again.")
         # Paused just as it finished: the file is already in place.
         if (proc.returncode == 0 or self.paused.is_set()) and final_path and Path(final_path).exists():
             if Path(final_path).name in self.before:
@@ -1903,10 +2012,9 @@ class LiveJob(Job, FfmpegProgressMixin):
         rec_ext = "mkv" if (container == "mkv" and not audio_only) else "ts"
         rec_path = self.out_dir / f"{self.stem}.{'recording.' if rec_ext == 'ts' else ''}{rec_ext}"
 
-        hdr = ffmpeg_header_args(s.get("headers"), s.get("cookie_header"), s.get("cookies"))
         args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-n"]
         for u in inputs:
-            args += hdr + ["-i", u]
+            args += ffmpeg_header_args(s, u) + ["-i", u]
         if len(inputs) >= 2:
             args += ["-map", "0:v:0?", "-map", "1:a:0?"] if not audio_only else ["-map", "1:a:0?"]
         else:
@@ -2204,13 +2312,10 @@ def summarize_info(info: dict) -> dict:
         if first:
             info = first
     formats = []
-    any_drm = False
     for f in info.get("formats") or []:
         vc, ac = f.get("vcodec"), f.get("acodec")
         if f.get("ext") == "mhtml" or (vc == "none" and ac == "none"):
             continue
-        drm = bool(f.get("has_drm"))
-        any_drm = any_drm or drm
         formats.append({
             "format_id": f.get("format_id"),
             "ext": f.get("ext"),
@@ -2226,7 +2331,7 @@ def summarize_info(info: dict) -> dict:
             "language": f.get("language"),
             "format_note": f.get("format_note"),
             "dynamic_range": f.get("dynamic_range"),
-            "has_drm": drm,
+            "has_drm": bool(f.get("has_drm")),
         })
     if not formats and info.get("url"):
         formats.append({"format_id": info.get("format_id") or "0", "ext": info.get("ext"),
@@ -2237,7 +2342,6 @@ def summarize_info(info: dict) -> dict:
                         "format_note": info.get("format_note"), "dynamic_range": info.get("dynamic_range"),
                         "has_drm": bool(info.get("has_drm"))})
     subs = sorted(k for k in (info.get("subtitles") or {}).keys() if k not in ("live_chat", "rechat"))
-    real_formats = [f for f in formats if not f["has_drm"]]
     return {
         "title": info.get("title") or info.get("fulltitle"),
         "thumbnail": info.get("thumbnail"),
@@ -2246,7 +2350,7 @@ def summarize_info(info: dict) -> dict:
         "extractor": info.get("extractor_key") or info.get("extractor"),
         "webpage_url": info.get("webpage_url"),
         "uploader": info.get("uploader") or info.get("channel"),
-        "has_drm": bool(formats) and not real_formats if any_drm else False,
+        "has_drm": bool(info.get("has_drm")) or (bool(formats) and all(f["has_drm"] for f in formats)),
         "formats": formats,
         "subtitles": subs,
         "automatic_captions": bool(info.get("automatic_captions")),
@@ -2600,9 +2704,9 @@ def cmd_preview(msg):
         raise ValueError("No URL given")
     kind = msg.get("kind") or "image"
     headers = msg.get("headers")
-    hdr = ffmpeg_header_args(headers, msg.get("cookie_header"), msg.get("cookies"))
     with UPDATE_GATE.use():  # waits while yt-dlp is being updated
         src = _resolve_preview_input(url, headers, msg.get("cookies"), msg.get("cookie_header"))[0]
+    hdr = ffmpeg_header_args(msg, src)
     duration = _num(msg.get("duration"))
     seek = max(0.0, duration * 0.1) if duration else 3.0
     if kind == "video" and duration:
