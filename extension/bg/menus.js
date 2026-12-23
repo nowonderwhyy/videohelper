@@ -119,7 +119,9 @@ let menuSignature = '';
 export function maybeRebuildMenus() {
   const parts = [state.settings.use_context_menu ? '1' : '0'];
   for (const [tabId, tab] of state.tabs) {
-    for (const m of tab.media.values()) parts.push(`${tabId}:${m.hash}:${m.selected}:${m.filename}:${m.dismissed ? 1 : 0}`);
+    for (const m of tab.media.values()) {
+      parts.push(`${tabId}:${m.hash}:${m.variants[m.selected]?.label}:${m.filename}:${!!m.dismissed}:${!!m.has_drm}`);
+    }
   }
   const sig = parts.join('|');
   if (sig === menuSignature) return;

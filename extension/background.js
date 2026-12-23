@@ -3,7 +3,8 @@
 
 import { state, restoreState, setReady, readyPromise, addPanelPort, sendState, sendAllPreviews, broadcast, onStateChange, findMedia, getTab, removeNotification } from './bg/state.js';
 import { native } from './bg/native.js';
-import { initDetector, loadSmartnaming, onTabUrlChanged, clearTab, scheduleProbe, queuePreview, isProbeSite, analyseLink } from './bg/detector.js';
+import { pickVariant } from './bg/manifests.js';
+import { initDetector, loadSmartnaming, onTabUrlChanged, clearTab, scheduleProbe, queuePreview, isProbeSite, analyseLink, enrichTab, findQualities } from './bg/detector.js';
 import { initDownloads, startMediaAction, stopJob, retryCompleted, completedAction, clearCompleted, reencodeCompleted, redownloadHistory, pump, startBatch, startPlaylist, stopBatch, pauseJob, resumeJob, dropPrivateJobs } from './bg/downloads.js';
 import { initMenus, updateBadges, applyDockMode, onCommand, maybeRebuildMenus, scheduleMenuRebuild, forgetBadge } from './bg/menus.js';
 import { initAutoUpdate } from './bg/autoupdate.js';
@@ -44,6 +45,13 @@ onSettingsChanged((settings) => {
   if (prev.dockmode !== settings.dockmode) applyDockMode();
   if (prev.use_context_menu !== settings.use_context_menu) scheduleMenuRebuild();
   if (prev.max_concurrent_downloads !== settings.max_concurrent_downloads) pump();
+  if (prev.preferred_quality !== settings.preferred_quality) {
+    for (const tab of state.tabs.values()) for (const m of tab.media.values()) {
+      if (m.user_selected || m.variants.length < 2) continue;
+      m.selected = pickVariant(m.variants, settings.preferred_quality);
+      m.size = m.variants[m.selected].size || null;
+    }
+  }
   if (prev.preview_mode !== settings.preview_mode) {
     state.previews.clear();
     for (const tab of state.tabs.values()) for (const m of tab.media.values()) queuePreview(m);
@@ -139,6 +147,8 @@ async function setPanelTab(entry, tabId) {
     t.favicon_url = tab.favIconUrl || t.favicon_url;
     t.incognito = !!tab.incognito;
     if (state.settings.auto_probe_sites && isProbeSite(tab.url) && !t.probe) scheduleProbe(tabId, tab.url, { force: true });
+    // Players can populate their source menu after playback begins.
+    if ([...t.media.values()].some(m => m.type === 'http' && !m.audio_source)) enrichTab(tabId).catch(() => {});
   }
   sendState(entry);
   sendAllPreviews(entry);
@@ -146,6 +156,10 @@ async function setPanelTab(entry, tabId) {
 
 async function handlePanelMessage(entry, msg) {
   const tabMedia = (hash) => findMedia(entry.tabId, hash) || findMedia(null, hash);
+  // A late discovery may have reordered the list after the last UI update.
+  // Only match the URL against known variants, never accept it as a new URL.
+  const variantIndex = media => msg.variant_url
+    ? media.variants.findIndex(v => v.url === msg.variant_url) : msg.variant;
   switch (msg.cmd) {
     case 'init':
       entry.windowId = msg.window_id ?? null;
@@ -159,13 +173,15 @@ async function handlePanelMessage(entry, msg) {
     case 'action': {
       const media = tabMedia(msg.media_hash);
       if (!media) throw new Error('This media is no longer available.');
-      return startMediaAction(media, { action: msg.action, variantIndex: msg.variant, filename: msg.filename, section: msg.section });
+      return startMediaAction(media, { action: msg.action, variantIndex: variantIndex(media), filename: msg.filename, section: msg.section });
     }
     case 'select_variant': {
       const media = tabMedia(msg.media_hash);
-      if (media && media.variants[msg.variant]) {
-        media.selected = msg.variant;
-        if (media.type === 'ytdlp') media.size = media.variants[msg.variant].size || null;
+      const index = media && variantIndex(media);
+      if (media && media.variants[index]) {
+        media.selected = index;
+        media.user_selected = true;
+        if (media.type === 'ytdlp' || media.type === 'http') media.size = media.variants[index].size || null;
         broadcast();
       }
       return;
@@ -243,8 +259,11 @@ async function handlePanelMessage(entry, msg) {
       state.notifications = [];
       broadcast();
       return;
+    case 'find_qualities':
+      return findQualities(entry.tabId);
     case 'scan_page': {
       const tab = await chrome.tabs.get(entry.tabId);
+      enrichTab(entry.tabId).catch(() => {});
       scheduleProbe(entry.tabId, tab.url, { force: true, refresh: true });
       return;
     }

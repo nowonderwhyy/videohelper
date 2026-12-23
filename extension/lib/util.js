@@ -1,5 +1,34 @@
 // Small helpers shared by background and UI code.
 
+// Direct sources are separate files. Adaptive streams still need the master
+// URL so yt-dlp can pair the selected picture with its audio and subtitles.
+export function mediaUrl(media, variant = media.variants?.[media.selected || 0]) {
+  if (media.type === 'http' && variant?.url) return variant.url;
+  return media.url || media.page_url;
+}
+
+export function canFindQualities(media, preferredHeight) {
+  if (media.dismissed || media.has_drm || media.audio_source || media.from_link || media.type === 'ytdlp') return false;
+  return media.variants.length === 1 || !preferredHeight || !media.variants.some(v => v.height >= preferredHeight);
+}
+
+// A different CDN needs at most the referring origin, never the original
+// path or its query string. Keep the browser's headers for the original URL.
+export function mediaHeaders(headers, originalUrl, targetUrl) {
+  const out = Object.fromEntries(Object.entries(headers || {}).filter(([, value]) => value));
+  if (!out.Referer || originalUrl === targetUrl) return out;
+  try {
+    if (new URL(originalUrl).origin !== new URL(targetUrl).origin) {
+      const ref = new URL(out.Referer);
+      if (ref.protocol === 'https:' && !targetUrl.startsWith('https:')) delete out.Referer;
+      else out.Referer = ref.origin + '/';
+    }
+  } catch {
+    delete out.Referer;
+  }
+  return out;
+}
+
 export function formatBytes(bytes) {
   if (bytes == null || !isFinite(bytes) || bytes < 0) return '';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];

@@ -520,7 +520,7 @@ body > #toast.leaving { opacity: 0; translate: 0 4px; }
 
 /* ---- batch: multi-select, playlists, links ---- */
 /* Row above the list: "Select all", "Download N selected", "Paste a link". It stays in view while videos are picked. */
-#list_tools { align-items: center; gap: var(--spacing-medium); margin: var(--spacing-medium) var(--spacing-large) 0; min-height: 1.9rem; }
+#list_tools { align-items: center; flex-wrap: wrap; gap: var(--spacing-medium); margin: var(--spacing-medium) var(--spacing-large) 0; min-height: 1.9rem; }
 #list_tools.selecting {
   position: sticky; top: 0; z-index: 5;
   margin: 0; padding: var(--spacing-medium) var(--spacing-large);
