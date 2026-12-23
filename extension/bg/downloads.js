@@ -108,10 +108,7 @@ async function buildRequest(media, { action, variantIndex, filename, savePath, s
     audio_format: s.audio_format || 'mp3',
     container: s.preferred_av_muxer || 'mp4',
     output_dir: outputDir,
-    filename: (() => {
-      const name = part ? partName(filename || media.filename || 'video', part) : sanitizeFilename(filename || media.filename || 'video');
-      return savePath ? name : freeName(outputDir, name);
-    })(),
+    filename: part ? partName(filename || media.filename || 'video', part) : sanitizeFilename(filename || media.filename || 'video'),
     ext,
     save_path: savePath || null,
     headers,
@@ -209,12 +206,13 @@ export async function startMediaAction(media, { action, variantIndex, filename, 
   media = { ...media, selected: variantIndex ?? media.selected ?? 0 };
   // A double click (or the shortcut pressed twice) must not start the same download twice.
   const kind = action === 'download_audio' ? 'audio' : 'video';
-  const running = [...state.jobs.values()].find(
+  const findRunning = () => action !== 'download_as' && [...state.jobs.values()].find(
     (j) => j.media_hash === media.hash && j.tab_id === media.tab_id && j.output_kind === kind
       && (media.type === 'http' ? j.request?.url === mediaUrl(media) : j.variant_index === media.selected)
       && sectionKey(j.request?.section) === sectionKey(part),
   );
-  if (running && action !== 'download_as') return { job_id: running.job_id, duplicate: true };
+  const running = findRunning();
+  if (running) return { job_id: running.job_id, duplicate: true };
   if (filename) {
     media.filename = sanitizeFilename(filename);
     media.user_renamed = true;
@@ -229,6 +227,11 @@ export async function startMediaAction(media, { action, variantIndex, filename, 
     savePath = res.path;
   }
   const request = await buildRequest(media, { action: action === 'download_as' ? 'download' : action, variantIndex: media.selected, filename: media.filename, savePath, section: part });
+  // Another action may have queued a job during the asynchronous lookups.
+  // Check again and reserve its name in the same turn as inserting the job.
+  const concurrent = findRunning();
+  if (concurrent) return { job_id: concurrent.job_id, duplicate: true };
+  if (!savePath) request.filename = freeName(request.output_dir, request.filename);
   const job = jobFromMedia(media, request, action, media.variants?.[media.selected || 0]);
   state.jobs.set(job.job_id, job);
   broadcast();

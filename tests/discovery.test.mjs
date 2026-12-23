@@ -213,6 +213,17 @@ test('480p playback exposes the 1080p direct source in that frame, and actions u
   assert.equal(retry.request.cookie_header, null);
 });
 
+test('simultaneous clicks share one job per file and reserve distinct names across resolutions', async () => {
+  const media = { type: 'http', hash: 'race', tab_id: tab.id, page_url: tab.url, url: low, filename: 'Movie',
+    variants: [{ url: high, height: 1080, label: '1080p' }, { url: low, height: 480, label: '480p' }] };
+  const [first, repeat, other] = await Promise.all([0, 0, 1].map(variantIndex => startMediaAction(media, { variantIndex })));
+  assert.equal(state.jobs.size, 2);
+  assert.equal(repeat.duplicate, true);
+  assert.equal(repeat.job_id, first.job_id);
+  assert.notEqual(other.job_id, first.job_id);
+  assert.deepEqual([...state.jobs.values()].map(j => [j.request.url, j.request.filename]), [[high, 'Movie'], [low, 'Movie [2]']]);
+});
+
 test('child-first HLS on one endpoint preserves query identity, even across a worker restart', async () => {
   const url = 'https://media.example/get.m3u8?quality=';
   const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=854x480\n?quality=480\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\n?quality=1080';

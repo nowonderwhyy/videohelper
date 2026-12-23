@@ -71,7 +71,7 @@ export function playerSourceLists() {
     const list = [];
     for (const s of sources.slice(0, 32)) {
       const src = s?.src || s?.file;
-      if (typeof src !== 'string' || src.length > 8192 || s.drm || s.keySystems) continue;
+      if (typeof src !== 'string' || !src.trim() || src.length > 8192 || s.drm || s.keySystems) continue;
       try {
         const url = new URL(src, document.baseURI).href;
         const labels = [s.height, s.size, s.res, s.label, s.quality].filter(Boolean).map(v => String(v).slice(0, 64));
@@ -82,7 +82,17 @@ export function playerSourceLists() {
   };
   try {
     for (const p of Object.values(window.videojs?.getPlayers?.() || {}).slice(0, 24)) {
-      try { collect(p?.currentSources?.()); } catch {}
+      try {
+        const current = p?.currentSources?.();
+        if (current?.length > 1) collect(current);
+        else if (!current?.[0]?.drm && !current?.[0]?.keySystems) {
+          // Video.js 8 can replace a relative source list with the one
+          // absolute URL now playing. The original options retain the list.
+          // Detection still requires an exact match with this video's URL.
+          const options = p?.options?.();
+          if (!options?.drm && !options?.keySystems) collect(options?.sources);
+        }
+      } catch {}
     }
   } catch {}
   if (typeof window.jwplayer === 'function') {

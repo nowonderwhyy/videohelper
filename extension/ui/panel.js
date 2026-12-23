@@ -212,8 +212,8 @@ function buildMain() {
   R.pickAllBox = h('label', { class: 'pick-all' }, R.pickAll, h('span', {}, 'Select all'));
   R.batchText = h('span', {});
   R.batchBtn = h('button', { class: 'primary', hidden: true, onclick: downloadPicked }, icon('download'), R.batchText);
-  R.linkBtn = h('button', { class: 'link-open tip-up-left', tooltip: 'Download a video or a playlist from its link', 'aria-expanded': 'false', onclick: () => (linkOpen ? closeLink() : openLink()) }, icon('link'), h('span', {}, 'Paste a link'));
-  R.qualities = h('button', { class: 'link-open', 'aria-label': 'Find qualities', tooltip: 'Check the player, then scan the page with yt-dlp if needed', onclick: findQualities }, icon('scan'), h('span', {}, 'Find qualities'));
+  R.linkBtn = h('button', { class: 'link-open tip-left', tooltip: 'Download a video or a playlist from its link', 'aria-expanded': 'false', onclick: () => (linkOpen ? closeLink() : openLink()) }, icon('link'), h('span', {}, 'Paste a link'));
+  R.qualities = h('button', { class: 'link-open find-qualities', 'aria-label': 'Find qualities', tooltip: 'Check the player, then scan the page with yt-dlp if needed', onclick: findQualities }, icon('scan'), h('span', {}, 'Find qualities'));
   R.listTools = h('hbox', { id: 'list_tools', hidden: true }, R.pickAllBox, R.batchBtn, R.qualities, h('spacer', { flex: '1' }), R.linkBtn);
   R.linkInput = h('input', { type: 'text', inputmode: 'url', placeholder: 'Paste a video or playlist link', 'aria-label': 'Video or playlist link', spellcheck: 'false', autocomplete: 'off' });
   R.linkAdd = h('button', { type: 'submit', class: 'primary' }, 'Add');

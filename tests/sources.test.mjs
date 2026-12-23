@@ -45,6 +45,20 @@ test('the manual player pass reads the current playlist entry and tolerates a di
   assert.deepEqual(playerSourceLists().map(list => list.map(s => sourceHeight(s.labels))), [[480, 720], [480, 1080]]);
 });
 
+test('Video.js can reduce currentSources to the playing URL but keep all renditions in options', () => {
+  globalThis.document = { baseURI: base, querySelectorAll: () => [] };
+  const sources = [{ src: 'low.mp4', res: 480 }, { src: 'full.mp4?sig=a%2Bb', res: 1080 }];
+  const currentSources = () => [{ src: base + 'low.mp4', type: 'video/mp4' }];
+  globalThis.window = { videojs: { getPlayers: () => ({
+    reduced: { currentSources, options: () => ({ sources }) },
+    protected: { currentSources, options: () => ({ sources, keySystems: {} }) },
+    drm: { currentSources: () => [{ ...sources[0], drm: {} }], options: () => ({ sources }) },
+    complete: { currentSources: () => sources, options: () => ({ sources: sources.slice().reverse() }) },
+  }) } };
+  const urls = [base + 'low.mp4', base + 'full.mp4?sig=a%2Bb'];
+  assert.deepEqual(playerSourceLists().map(list => list.map(s => s.url)), [urls, urls]);
+});
+
 test('filename IDs, bitrate labels and timestamps alone are not quality markers', () => {
   assert.equal(urlHeight(base + 'id-1080.mp4?start=480&token=1080p'), null);
   assert.equal(urlHeight(base + 'movie-1080p60.mp4'), 1080);
