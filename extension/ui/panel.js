@@ -1,7 +1,7 @@
 // VideoHelper panel (popup and sidebar share this script).
 import { ICONS } from './icons.js';
 import { applyAppearance, setSettings, VERSION, DEFAULT_SETTINGS } from '../lib/settings.js';
-import { formatBytes, formatSpeed, formatBitrate, formatDuration, formatEta, hostnameOf, baseDomain, faviconUrl, qualityClass, parseTime, mediaUrl, canFindQualities } from '../lib/util.js';
+import { formatBytes, formatSpeed, formatBitrate, formatDuration, formatEta, hostnameOf, baseDomain, faviconUrl, qualityClass, parseTime, mediaUrl, canFindQualities, outputExtension } from '../lib/util.js';
 import { codecName } from '../bg/manifests.js';
 
 const DOCK = document.documentElement.getAttribute('dockmode') || 'popup';
@@ -136,16 +136,6 @@ const ACTION_UI = {
 function actionFor(m) {
   const host = baseDomain(hostnameOf(m.page_url));
   return settings.default_action_per_hostname?.[host] || settings.default_action || 'download';
-}
-
-function outputExt(m, action, v) {
-  const audioOnly = action === 'download_audio' || v?.audio_only;
-  if (audioOnly) {
-    if (m.type === 'http' && m.audio_source && action !== 'download_audio') return m.extension || settings.audio_format;
-    return settings.audio_format || 'mp3';
-  }
-  if (m.type === 'http') return v?.extension || m.extension || 'mp4';
-  return settings.preferred_av_muxer || 'mp4';
 }
 
 async function copyText(text) {
@@ -577,7 +567,7 @@ function updateMediaCard(el, m) {
   const r = el._refs;
   const action = actionFor(m);
   const v = m.variants?.[m.selected || 0] || null;
-  const ext = outputExt(m, action, v);
+  const ext = outputExtension(m, action, v, settings);
   const size = v?.size || m.size || null;
 
   setThumb(r, m.hash, m.thumbnail_url);

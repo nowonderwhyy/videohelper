@@ -7,9 +7,21 @@ export function mediaUrl(media, variant = media.variants?.[media.selected || 0])
   return media.url || media.page_url;
 }
 
+// Keep the panel, Save As dialog and native job in agreement.
+export function outputExtension(media, action, variant, settings) {
+  if (action === 'download_audio' || variant?.audio_only) {
+    if (media.type === 'http' && media.audio_source && action !== 'download_audio') return media.extension || settings.audio_format;
+    return settings.audio_format || 'mp3';
+  }
+  if (settings.preferred_av_muxer === 'mkv') return 'mkv';
+  if (media.type !== 'http') return 'mp4';
+  const ext = variant?.extension || media.extension || 'mp4';
+  return ext === 'mov' || ext === 'ts' ? 'mp4' : ext;
+}
+
 export function canFindQualities(media, preferredHeight) {
   if (media.dismissed || media.has_drm || media.audio_source || media.from_link || media.type === 'ytdlp') return false;
-  return media.variants.length === 1 || !preferredHeight || !media.variants.some(v => v.height >= preferredHeight);
+  return media.type === 'http' || media.variants.length === 1 || !preferredHeight || !media.variants.some(v => v.height >= preferredHeight);
 }
 
 // A different CDN needs at most the referring origin, never the original

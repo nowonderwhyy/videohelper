@@ -5,7 +5,7 @@
 import { state, getTab, broadcast, sendPreview, readyPromise } from './state.js';
 import { native } from './native.js';
 import { collectPageInfo, playerSourceLists, sourceHeight, urlHeight } from './sources.js';
-import { isHlsMaster, parseHlsMaster, parseHlsMedia, parseDash, hlsVariants, dashVariants, probeVariants, pickVariant } from './manifests.js';
+import { isHlsMaster, parseHlsMaster, parseHlsMedia, parseDash, hlsVariants, dashVariants, probeVariants, pickVariant, estimatedBytes } from './manifests.js';
 import { hashString, hostnameOf, canFindQualities, mediaHeaders } from '../lib/util.js';
 import { parseSmartnaming, findRule, applySmartnaming, sanitizeFilename, sanitizeSubdir, DEFAULT_SMARTNAMING_SOURCE } from '../lib/smartnaming.js';
 
@@ -133,8 +133,9 @@ function classify(details) {
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
   if (isBlockedHost(u.hostname)) return null;
   const ct = header(details, 'content-type').split(';')[0].trim().toLowerCase();
-  let path = u.pathname.toLowerCase();
+  let path = u.pathname;
   try { path = decodeURIComponent(path); } catch {} // A literal % should not break MIME detection.
+  path = path.toLowerCase();
   if (HLS_TYPES.has(ct) || path.endsWith('.m3u8') || path.endsWith('.m3u')) return { type: 'hls', ct };
   if (DASH_TYPES.has(ct) || path.endsWith('.mpd')) return { type: 'dash', ct };
   if (SEGMENT_TYPES.has(ct) || SEGMENT_EXT.test(path)) return null;
@@ -268,18 +269,22 @@ function underManifestDir(tab, url) {
   return (tab.manifestDirs || []).some((d) => url.startsWith(d));
 }
 
+function httpHash(tab, frameId, url) {
+  return hashString(`${tab.id}|http|${frameId}|${normalizeHttpKey(url)}`);
+}
+
 function addHttpMedia(tab, details, c, base) {
   const size = totalSize(details);
   const minBytes = (state.settings.min_file_size_kb || 0) * 1024;
   if (size != null && size < minBytes) return;
-  const key = normalizeHttpKey(details.url);
-  const hash = hashString(`${tab.id}|http|${base.frame_id}|${key}`);
+  const hash = httpHash(tab, base.frame_id, details.url);
   const existing = tab.media.get(hash) || [...tab.media.values()].find(m =>
     m.type === 'http' && m.frame_id === base.frame_id && m.variants.some(v => v.url === details.url));
   if (existing) {
     if (base.direct_file) existing.direct_file = true;
     const variant = existing.variants.find(v => v.url === details.url) ||
       existing.variants.find(v => v.url === existing.url);
+    if (variant && variant.url !== existing.url && !variant.playing) scheduleEnrich(tab.id);
     if (size && variant && !variant.size) {
       variant.size = size;
       existing.size = existing.variants[existing.selected]?.size || null;
@@ -408,7 +413,7 @@ async function addHlsMedia(tab, url, base) {
       }
       if (detections.get(tab) !== detection) return;
       if (!info.live && info.duration) {
-        for (const v of variants) if (v.bandwidth) v.size = Math.round(v.bandwidth * info.duration / 8);
+        for (const v of variants) v.size = estimatedBytes(info.duration, v.bandwidth);
       }
       if (!variants.length) return;
       const subtitles = [...new Set(master.subtitles.map((s) => s.language).filter(Boolean))];
@@ -544,7 +549,8 @@ export async function findQualities(tabId) {
   const before = new Map(targets.map(m => [m, new Set(m.variants.map(v => v.height))]));
   await enrichTab(tabId, { checkPlayers: true });
   if (detections.get(tab) !== detection) return;
-  if (targets.some(m => !m.has_drm && m.variants.some(v => v.height && !before.get(m).has(v.height)))) {
+  if (targets.some(m => !m.has_drm && m.variants.length > 1 &&
+      m.variants.some(v => !v.playing && v.height && !before.get(m).has(v.height)))) {
     return 'More qualities are available in the picker.';
   }
   if (targets.every(m => m.has_drm)) return 'This player uses protected media.';
@@ -839,6 +845,26 @@ function scheduleEnrich(tabId) {
   }, 400));
 }
 
+// A second player can start using a file that was previously just an
+// alternative. Give it a separate card before updating either player's list.
+function separatePlayers(tab, frameId, players) {
+  const active = new Set(players.map(p => stripHash(p.current)));
+  if (active.size < 2) return;
+  for (const m of tab.media.values()) {
+    if (m.type !== 'http' || m.frame_id !== frameId || m.variants.length < 2 || !active.has(stripHash(m.url))) continue;
+    for (const v of m.variants) {
+      if (!active.has(v.url) || v.url === m.url) continue;
+      const hash = httpHash(tab, frameId, v.url);
+      if (tab.media.has(hash)) continue;
+      tab.media.set(hash, newMedia(hash, {
+        tab_id: tab.id, frame_id: frameId, frame_url: m.frame_url, page_url: m.page_url, incognito: tab.incognito,
+        url: v.url, extension: v.extension, size: v.size, direct_file: true, has_drm: m.has_drm,
+        headers: mediaHeaders(m.headers, m.url, v.url), variants: [{ ...v, playing: true }],
+      }));
+    }
+  }
+}
+
 // Anchor declarations to a file actually observed in this frame. Never infer
 // sibling URLs by rewriting quality tokens, or combine unrelated players.
 function matchPlayer(tab, frameId, player, active, apiList) {
@@ -880,6 +906,7 @@ function matchPlayer(tab, frameId, player, active, apiList) {
     variants.set(url, variant);
   }
   const playing = variants.get(current);
+  if (!playing) return;
   playing.height = player.height || playing.height || urlHeight(current);
   playing.width = player.width || null;
   if (player.duration) media.duration = player.duration;
@@ -957,6 +984,7 @@ export async function enrichTab(tabId, { checkPlayers = false } = {}) {
       if (!result) continue;
       const { players, ...info } = result;
       if (!frameId) tab.page = info;
+      if (players?.length > 1) separatePlayers(tab, frameId, players);
       for (const player of players || []) {
         const apiList = lists.get(documentId)?.find(list => Array.isArray(list) && list.length <= 32 &&
           list.some(s => s?.url === player.current));

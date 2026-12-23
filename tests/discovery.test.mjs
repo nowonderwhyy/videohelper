@@ -112,6 +112,42 @@ test('a manual scan can improve a 360/480 list via a matching API without probin
   assert.equal(probes, 0);
 });
 
+test('starting a second player on a grouped alternative gives each player its own card', async () => {
+  const a = { current: low, height: 480, sources: [{ url: high, type: 'video/webm', labels: ['1080p'] }] };
+  const b = { current: high, height: 1080, sources: [] };
+  for (const order of [[a, b], [b, a]]) {
+    clearTab(tab.id);
+    frames = [{ frameId: 0, result: { players: [a] } }];
+    receive(low);
+    await wait(10);
+    await enrichTab(tab.id);
+    const [group] = getTab(tab.id).media.values();
+    assert.equal(group.variants.length, 2);
+    frames[0].result.players = order;
+    receive(high, 'video/webm');
+    await wait(10);
+    await enrichTab(tab.id);
+    const media = [...getTab(tab.id).media.values()];
+    assert.deepEqual(media.map(m => m.variants.map(v => v.height)), [[480], [1080]]);
+    assert.equal(media[1].url, high);
+  }
+});
+
+test('learning the current height alone must not skip the helper scan', async () => {
+  let probes = 0;
+  native.request = async () => {
+    probes++;
+    return { formats: [{ height: 480 }, { height: 1080 }] };
+  };
+  frames = [{ frameId: 0, result: { players: [{ current: low, height: 480, sources: [] }] } }];
+  receive(low);
+  await wait(10);
+  await findQualities(tab.id);
+  assert.equal(probes, 1);
+  const analysis = [...getTab(tab.id).media.values()].find(m => m.type === 'ytdlp');
+  assert.deepEqual(analysis.variants.map(v => v.height), [1080, 480]);
+});
+
 test('a fresh page scan upgrades an automatic choice but preserves manual selections', async () => {
   let formats = [{ height: 480 }];
   native.request = async () => ({ formats, title: 'Test' });
@@ -262,4 +298,17 @@ test('playlists use the tighter of the per-download and site speed limits', asyn
   state.settings.speed_limit = 10;
   await startPlaylist(t.id, 'list');
   assert.deepEqual([...state.jobs.values()].map(j => j.request.rate_limit), ['4M', '10M']);
+});
+
+test('Retry retains the requested height when a later analysis lists only 480p', async () => {
+  const m = { type: 'ytdlp', hash: 'movie', tab_id: tab.id, page_url: tab.url, url: tab.url, selected: 0,
+    variants: [{ label: '480p', height: 480, format: 'b[height=480]' }] };
+  getTab(tab.id).media.set(m.hash, m);
+  state.completed.push({ type: m.type, id: 'failed', job_id: 'old', tab_id: tab.id, media_hash: m.hash,
+    quality_label: '1080p', page_url: tab.url, action: 'download', status: 'failed',
+    request: { url: tab.url, kind: 'ytdlp', filename: 'movie', ext: 'mp4', format: 'b[height=1080]' } });
+  await retryCompleted('failed');
+  const [job] = state.jobs.values();
+  assert.equal(job.quality_label, '1080p');
+  assert.equal(job.request.format, 'b[height=1080]');
 });

@@ -246,6 +246,10 @@ function distinctVariants(variants) {
   });
 }
 
+export function estimatedBytes(duration, bandwidth) {
+  return duration && bandwidth ? Math.round(bandwidth * duration / 8) : null;
+}
+
 export function hlsVariants(master, duration) {
   const withVideo = master.variants.filter((v) => v.height || !/^(mp4a|ac-3|ec-3|opus)[^,]*$/i.test(v.codecs));
   const source = withVideo.length ? withVideo : master.variants;
@@ -260,7 +264,7 @@ export function hlsVariants(master, duration) {
         fps: v.fps,
         bandwidth: v.bandwidth,
         codecs: v.codecs,
-        size: duration && v.bandwidth ? Math.round((v.bandwidth * duration) / 8) : null,
+        size: estimatedBytes(duration, v.bandwidth),
         format: selectorFor(v),
         url: v.url,
         separate_audio: separateAudio.has(v.audio_group),
@@ -281,13 +285,13 @@ export function dashVariants(dash) {
       fps: v.fps,
       bandwidth: v.bandwidth + bestAudio,
       codecs: v.codecs,
-      size: dash.duration ? Math.round(((v.bandwidth + bestAudio) * dash.duration) / 8) : null,
+      size: estimatedBytes(dash.duration, v.bandwidth + bestAudio),
       format: selectorFor(v),
       demuxer: 'dash',
     });
   }
   if (!out.length && dash.audio.length) {
-    out.push({ label: 'audio', height: null, bandwidth: bestAudio, codecs: '', size: dash.duration ? Math.round((bestAudio * dash.duration) / 8) : null, format: 'ba/b', demuxer: 'dash', audio_only: true });
+    out.push({ label: 'audio', height: null, bandwidth: bestAudio, codecs: '', size: estimatedBytes(dash.duration, bestAudio), format: 'ba/b', demuxer: 'dash', audio_only: true });
   }
   return out;
 }

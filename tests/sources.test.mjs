@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { collectPageInfo, playerSourceLists, sourceHeight, urlHeight } from '../extension/bg/sources.js';
-import { mediaHeaders, mediaUrl } from '../extension/lib/util.js';
+import { mediaHeaders, mediaUrl, outputExtension } from '../extension/lib/util.js';
 
 const base = 'https://cdn.example/clips/';
 const element = attrs => ({ getAttribute: key => attrs[key] ?? null });
@@ -58,6 +58,15 @@ test('direct Copy follows the requested file, while adaptive Copy keeps the mast
   const card = { type: 'http', url: base + 'low.mp4', variants: [{ url: base + 'full.mp4' }], selected: 0 };
   assert.equal(mediaUrl(card), base + 'full.mp4');
   assert.equal(mediaUrl({ ...card, type: 'hls', url: base + 'master.m3u8' }), base + 'master.m3u8');
+});
+
+test('output file type follows the selected direct file and the helper remux rules', () => {
+  const card = { type: 'http', extension: 'mp4' };
+  const selected = { extension: 'webm' };
+  assert.equal(outputExtension(card, 'download', selected, {}), 'webm');
+  assert.equal(outputExtension(card, 'download', { extension: 'mov' }, {}), 'mp4');
+  assert.equal(outputExtension(card, 'download', selected, { preferred_av_muxer: 'mkv' }), 'mkv');
+  assert.equal(outputExtension(card, 'download_audio', selected, { audio_format: 'm4a' }), 'm4a');
 });
 
 test('a new CDN receives no private referrer path or query, and downgrades receive no referrer', () => {
