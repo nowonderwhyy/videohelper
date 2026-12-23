@@ -9,7 +9,7 @@
 No remote servers · No watermarks · No premium tier or license checks
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.1.0-0f6cdb?style=flat-square" alt="Version 1.1.0" />
+  <img src="https://img.shields.io/badge/version-1.2.0-0f6cdb?style=flat-square" alt="Version 1.2.0" />
   <img src="https://img.shields.io/badge/manifest-V3-2b7a78?style=flat-square" alt="Manifest V3" />
   <img src="https://img.shields.io/badge/browsers-Brave%20%C2%B7%20Chrome%20%C2%B7%20Edge-334155?style=flat-square" alt="Brave, Chrome, Edge" />
   <img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square" alt="Windows" />
@@ -20,6 +20,7 @@ No remote servers · No watermarks · No premium tier or license checks
   <a href="#features">Features</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#finding-higher-quality-video">Finding Higher Quality Video</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#speed">Speed</a> ·
   <a href="#privacy">Privacy</a> ·
@@ -135,6 +136,18 @@ Your downloaded media files are never touched.
 
 ---
 
+## Finding Higher Quality Video
+
+If a video starts at 480p, open VideoHelper and check the quality picker. When the page also advertises 1080p, you can download that file while playback stays at 480p.
+
+1. **Check the picker.** VideoHelper reads the player's direct sources, including embedded players, plus HLS and DASH quality lists. For direct files, *player source* marks the file the browser was using when VideoHelper checked. **Copy URL** copies the selected file. Adaptive streams keep the master URL so the downloader can find separate audio.
+2. **Try Find qualities** above the list if the available choices are limited. This checks the player's current Video.js or JW Player sources when available. If no extra resolution turns up, the local helper scans the page with yt-dlp. A new page analysis appears on its own card.
+3. **Choose your default** under **Settings → Downloads → Preferred video quality**. The initial preference is 1080p. An explicit choice in the picker takes priority for that video.
+
+Some sites create a URL only after the player changes quality. If the player, playlist and page analysis all lack the higher resolution, switch quality on the site once and reopen VideoHelper. It never fabricates higher-resolution links. DRM-protected streams remain unsupported.
+
+To update an existing unpacked installation, let any active downloads finish and click **Settings → Restart extension** in VideoHelper. The helper runs from the same folder and reconnects automatically.
+
 ## How It Works
 
 Browsers don't allow extensions to run local binaries directly, so VideoHelper pairs a Manifest V3 extension with a lightweight native messaging host (`helper/videohelper_host.py`) that only runs when the browser needs it.
@@ -164,11 +177,13 @@ VideoHelper is tuned so clicking **Download** feels immediate rather than waitin
 | **Warm spare `yt-dlp` worker** | **~3× faster starts** (small direct file: `3.9 s → 1.4 s`; cached YouTube: `2.2 s → 1.0 s`) | Keeps one pre-started `yt-dlp` process waiting (~60 MB RAM) while the browser is connected. Disable by setting `"spare_ytdlp": false` in `helper\config.json`. |
 | **In-process analysis + 20-min cache** | **Instant reopen**, downloads begin in `1–2 s` | Keeps `yt-dlp` loaded for `~3–4 s` page analysis and caches results (without cookies) in `%TEMP%\VideoHelper-info` for 20 minutes. **Scan page** / **Try again** always re-analyse fresh. |
 | **Optional `aria2c` chunking** | **Up to 4× throughput** on throttled servers (`1.1 → 4.4 MiB/s` on archive.org) | Splits direct files into 1 MB chunks across multiple connections (**Settings → Downloads → Connections per download**, default `8`). Automatically falls back if a server rejects it; YouTube always uses `yt-dlp`'s own downloader. |
-| **Concurrent stream segments** | Multi-fragment HLS & DASH | Fetches multiple stream pieces at once with or without `aria2c`. |
+| **Concurrent stream segments** | Multi-fragment HLS & DASH | Fetches multiple pieces at once. Uncapped transfers use a larger initial read buffer and reduce progress reporting on supported yt-dlp versions. |
 
 **Speed limits** (**Settings → Downloads**): Cap each download at `Off`, `1`, `2`, `5`, or `10 MB/s` (honored across all `aria2c` connections; streams switch to single-segment fetching so the cap holds). *Limit YouTube downloads to 4 MB/s* in YouTube settings still works — the lower limit wins. Trimmed clips (*Download part…*) are fetched directly by `ffmpeg` and aren't throttled.
 
 ---
+
+On a local 17.46 MiB HLS fixture with 100 segments and eight connections, median completion time fell from 1.004 s to 0.516 s. Adding 40 ms of server delay per segment gave 1.182 s and 0.875 s respectively. These are five runs per version with a warm worker and yt-dlp 2026.12.12. Direct MP4 downloads with aria2c took 0.260 s in both versions. Actual gains depend on the server, network and segment sizes.
 
 ## Privacy
 
@@ -185,6 +200,15 @@ VideoHelper is tuned so clicking **Download** feels immediate rather than waitin
 | **`yt-dlp` update record** | `%LOCALAPPDATA%\VideoHelper\ytdlp-update.json` | Dates of last check/update and version only. Turn off *Keep yt-dlp up to date* to stop daily `pypi.org` checks. |
 
 ---
+
+## Testing
+
+Run the regression tests from the repository root with Node.js 22.7+ and Python. The helper integration test uses installed yt-dlp and ffmpeg to generate and serve a small video on the loopback interface. It skips that test when either tool is unavailable.
+
+```powershell
+node --test tests/*.test.mjs
+python -B -m unittest discover -s tests -p "test_*.py" -v
+```
 
 ## Limits & Troubleshooting
 
