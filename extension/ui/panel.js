@@ -1,7 +1,7 @@
 // VideoHelper panel (popup and sidebar share this script).
 import { ICONS } from './icons.js';
 import { applyAppearance, setSettings, VERSION, DEFAULT_SETTINGS } from '../lib/settings.js';
-import { formatBytes, formatSpeed, formatBitrate, formatDuration, formatEta, hostnameOf, baseDomain, faviconUrl, qualityClass, parseTime } from '../lib/util.js';
+import { formatBytes, formatSpeed, formatBitrate, formatDuration, formatEta, hostnameOf, baseDomain, faviconUrl, qualityClass, parseTime, mediaUrl, canFindQualities, outputExtension } from '../lib/util.js';
 import { codecName } from '../bg/manifests.js';
 
 const DOCK = document.documentElement.getAttribute('dockmode') || 'popup';
@@ -138,16 +138,6 @@ function actionFor(m) {
   return settings.default_action_per_hostname?.[host] || settings.default_action || 'download';
 }
 
-function outputExt(m, action, v) {
-  const audioOnly = action === 'download_audio' || v?.audio_only;
-  if (audioOnly) {
-    if (m.type === 'http' && m.audio_source && action !== 'download_audio') return m.extension || settings.audio_format;
-    return settings.audio_format || 'mp3';
-  }
-  if (m.type === 'http') return m.extension || 'mp4';
-  return settings.preferred_av_muxer || 'mp4';
-}
-
 async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
@@ -162,12 +152,17 @@ async function copyText(text) {
   }
 }
 
+function selectedVariant(m) {
+  const variant = m.selected || 0;
+  return { variant, variant_url: m.type === 'http' ? m.variants[variant]?.url : undefined };
+}
+
 async function doAction(m, action, filename, button) {
-  if (action === 'copy') return copyText(m.url);
+  if (action === 'copy') return copyText(mediaUrl(m));
   if (button) button.disabled = true; // no second job from a double click
   if (action === 'download_as') toast('Choose where to save the file…');
   try {
-    const res = await call('action', { media_hash: m.hash, action, variant: m.selected || 0, filename });
+    const res = await call('action', { media_hash: m.hash, action, ...selectedVariant(m), filename });
     if (res?.duplicate) toast('Already downloading');
   } catch (e) {
     toast(e.message);
@@ -217,8 +212,9 @@ function buildMain() {
   R.pickAllBox = h('label', { class: 'pick-all' }, R.pickAll, h('span', {}, 'Select all'));
   R.batchText = h('span', {});
   R.batchBtn = h('button', { class: 'primary', hidden: true, onclick: downloadPicked }, icon('download'), R.batchText);
-  R.linkBtn = h('button', { class: 'link-open tip-up-left', tooltip: 'Download a video or a playlist from its link', 'aria-expanded': 'false', onclick: () => (linkOpen ? closeLink() : openLink()) }, icon('link'), h('span', {}, 'Paste a link'));
-  R.listTools = h('hbox', { id: 'list_tools', hidden: true }, R.pickAllBox, R.batchBtn, h('spacer', { flex: '1' }), R.linkBtn);
+  R.linkBtn = h('button', { class: 'link-open tip-left', tooltip: 'Download a video or a playlist from its link', 'aria-expanded': 'false', onclick: () => (linkOpen ? closeLink() : openLink()) }, icon('link'), h('span', {}, 'Paste a link'));
+  R.qualities = h('button', { class: 'link-open find-qualities', 'aria-label': 'Find qualities', tooltip: 'Check the player, then scan the page with yt-dlp if needed', onclick: findQualities }, icon('scan'), h('span', {}, 'Find qualities'));
+  R.listTools = h('hbox', { id: 'list_tools', hidden: true }, R.pickAllBox, R.batchBtn, R.qualities, h('spacer', { flex: '1' }), R.linkBtn);
   R.linkInput = h('input', { type: 'text', inputmode: 'url', placeholder: 'Paste a video or playlist link', 'aria-label': 'Video or playlist link', spellcheck: 'false', autocomplete: 'off' });
   R.linkAdd = h('button', { type: 'submit', class: 'primary' }, 'Add');
   R.linkSpin = h('span', { class: 'spinner' });
@@ -258,7 +254,7 @@ function buildMain() {
       h('spacer', { flex: '1' }),
       h('button', { class: 'icon', 'aria-label': 'Close', onclick: () => { showNomedia = false; render(); } }, icon('close')),
     ),
-    h('p', { class: 'desc' }, 'Start the video (and skip ads if any) to help detect the media. You can also reload the page, or let yt-dlp analyse it.'),
+    h('p', { class: 'desc' }, 'Start the video and skip any ads. If you see only low resolutions, try Find qualities above. Some sites reveal a new link only when you switch quality in the player.'),
     h('hbox', { pack: 'end', wrap: true },
       h('button', { tooltip: 'Reload the page without cache', class: 'tip-up', onclick: () => send('force_reload') }, 'Force detection'),
       h('button', { class: 'primary tip-up-left', tooltip: 'Ask the local helper (yt-dlp) to find videos on this page', onclick: () => { send('scan_page'); showNomedia = false; render(); } }, icon('scan'), h('span', {}, 'Scan page with yt-dlp')),
@@ -303,6 +299,19 @@ function buildMain() {
 }
 
 let showNomedia = false;
+
+async function findQualities() {
+  const id = S.tab.id;
+  R.qualities.disabled = true;
+  try {
+    const message = await call('find_qualities');
+    if (message && S.tab.id === id) toast(message);
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    R.qualities.disabled = false;
+  }
+}
 
 // Several at once (panel-only state: lost when the popup closes, which is fine).
 const picked = new Set(); // hashes of the media cards ticked for "Download N selected"
@@ -478,7 +487,11 @@ function createMediaCard() {
     } else if (!name) r.fname.textContent = r.fname.dataset.before || '';
   });
   r.select.addEventListener('change', () => {
-    send('select_variant', { media_hash: el._media.hash, variant: Number(r.select.value) });
+    const m = el._media;
+    m.selected = Number(r.select.value);
+    m.size = m.variants[m.selected].size || null;
+    updateMediaCard(el, m); // Download or Copy may follow before the next background broadcast.
+    send('select_variant', { media_hash: m.hash, ...selectedVariant(m) });
   });
   r.mainBtn.addEventListener('click', () => {
     const m = el._media;
@@ -540,6 +553,8 @@ function buildMenuOptions(select, current) {
 
 function variantLabel(v) {
   const bits = [v.label || 'default'];
+  if (v.extension && v.height) bits.push(v.extension.toUpperCase());
+  if (v.playing) bits.push('player source');
   const codec = codecName(v.codecs);
   if (codec && v.height) bits.push(codec);
   if (v.size) bits.push(formatBytes(v.size));
@@ -552,7 +567,7 @@ function updateMediaCard(el, m) {
   const r = el._refs;
   const action = actionFor(m);
   const v = m.variants?.[m.selected || 0] || null;
-  const ext = outputExt(m, action, v);
+  const ext = outputExtension(m, action, v, settings);
   const size = v?.size || m.size || null;
 
   setThumb(r, m.hash, m.thumbnail_url);
@@ -561,7 +576,8 @@ function updateMediaCard(el, m) {
   r.pick.checked = pickMode && picked.has(m.hash);
   r.pick.disabled = !!m.has_drm;
   el.classList.toggle('picked', r.pick.checked);
-  const saved = S.completed.find((c) => c.status === 'finished' && c.media_hash === m.hash && c.kind !== 'reencode');
+  const saved = S.completed.find((c) => c.status === 'finished' && c.media_hash === m.hash && c.kind !== 'reencode'
+    && (m.type !== 'http' || c.media_url === mediaUrl(m)));
   r.tags.replaceChildren(...typeTags(m));
   if (m.from_link) r.tags.prepend(h('span', { class: 'tag', title: 'Added from a link' }, 'link'));
   if (saved) r.tags.append(h('span', { class: 'tag saved', title: `Already downloaded: ${saved.filename}` }, '✓ saved'));
@@ -703,7 +719,7 @@ async function submitPart(el) {
   try {
     const action = actionFor(m) === 'download_audio' ? 'download_audio' : 'download';
     const res = await call('action', {
-      media_hash: m.hash, action, variant: m.selected || 0, filename: el._refs.fname.textContent.trim(),
+      media_hash: m.hash, action, ...selectedVariant(m), filename: el._refs.fname.textContent.trim(),
       section: { start: p.start, end: p.end, precise: f.precise.checked },
     });
     if (res?.duplicate) toast('Already downloading this part');
@@ -1364,7 +1380,10 @@ function renderMain() {
     setTimeout(() => R.linkInput.focus(), 0);
   }
   renderLink();
-  show(R.listTools, pickMode || !R.linkBtn.hidden);
+  const canScan = !n && !linkOpen && !isRestrictedUrl(S.tab.url) && media.some(m => canFindQualities(m, settings.preferred_quality));
+  show(R.qualities, canScan);
+  R.qualities.disabled = S.tab.probe?.status === 'running';
+  show(R.listTools, canScan || pickMode || !R.linkBtn.hidden);
 
   const nothing = items.length === 0;
   const probe = S.tab.probe;

@@ -520,7 +520,7 @@ body > #toast.leaving { opacity: 0; translate: 0 4px; }
 
 /* ---- batch: multi-select, playlists, links ---- */
 /* Row above the list: "Select all", "Download N selected", "Paste a link". It stays in view while videos are picked. */
-#list_tools { align-items: center; gap: var(--spacing-medium); margin: var(--spacing-medium) var(--spacing-large) 0; min-height: 1.9rem; }
+#list_tools { align-items: center; flex-wrap: wrap; gap: var(--spacing-medium); margin: var(--spacing-medium) var(--spacing-large) 0; min-height: 1.9rem; }
 #list_tools.selecting {
   position: sticky; top: 0; z-index: 5;
   margin: 0; padding: var(--spacing-medium) var(--spacing-large);
@@ -531,6 +531,7 @@ body > #toast.leaving { opacity: 0; translate: 0 4px; }
 #list_tools .pick-all { display: inline-flex; align-items: center; gap: var(--spacing-small); cursor: pointer; font-size: 0.9rem; white-space: nowrap; }
 #list_tools input[type="checkbox"], .media .pick input, .pl-row input { accent-color: var(--sky-600); margin: 0; cursor: pointer; }
 #list_tools .link-open { font-size: 0.85rem; }
+#list_tools .find-qualities::after { left: 0; transform: translateY(100%); max-width: min(220px, 100vw - 8rem); }
 #list_tools .link-open.active { background-color: var(--theme-control-bg-hover); }
 #list_tools button svg { width: 14px; height: 14px; }
 

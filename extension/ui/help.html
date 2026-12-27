@@ -174,7 +174,13 @@
             <strong>Network sniffing.</strong> The extension watches the requests a page makes and recognises video and
             audio files (MP4, WebM, MP3…), HLS playlists (<span class="tag">hls</span><span class="tag">m3u8</span>) and DASH
             manifests (<span class="tag">mpd</span>). Direct files are tagged <span class="tag">http</span>. It reads
-            playlists to list every available quality.
+            playlists to list the qualities they advertise.
+          </li>
+          <li>
+            <strong>Video quality.</strong> A player can play 480p and still list a 1080p file. VideoHelper checks
+            the player and embedded frames for alternatives. Pick a quality in the panel to download it without
+            changing playback. For direct files, <strong>Copy URL</strong> follows your selection.
+            For adaptive streams, it keeps the playlist so audio stays available.
           </li>
           <li>
             <strong>Site analysis.</strong> On sites yt-dlp knows (YouTube, Vimeo, X/Twitter, TikTok, Instagram, Reddit,
@@ -192,6 +198,7 @@
         <table class="actions">
           <tr><td><span class="ico" data-icon="settings"></span>Settings</td><td>Download folder, quality, MKV, notifications, history, appearance, the local helper status, and more.</td></tr>
           <tr><td>No video?</td><td>Tips for when nothing is detected, plus <strong>Force detection</strong> and <strong>Scan page with yt-dlp</strong>.</td></tr>
+          <tr><td><span class="ico" data-icon="scan"></span>Find qualities</td><td>Checks the current player for more files, including Video.js and JW Player sources. If that finds nothing new, yt-dlp analyses the page. Some sites only provide a higher quality after you switch playback in the player.</td></tr>
           <tr><td><span class="ico" data-icon="link"></span>Paste a link</td><td>Downloads from a link without opening its page. Paste a video or playlist link and it's listed like a detected video (<span class="tag">link</span>).</td></tr>
           <tr><td>Select all / Download N selected</td><td>When a page has two or more videos, tick the ones you want (or <strong>Select all</strong>) to download them together, each in the quality chosen on its card.</td></tr>
           <tr><td><span class="ico" data-icon="download"></span>Download playlist</td><td>On a playlist page (YouTube, Vimeo showcases, SoundCloud sets, Bandcamp albums…), downloads every video, or the ones ticked under <strong>Choose videos</strong>, in one quality. They go into a folder named after the playlist, as "01 - Title", "02 - Title"… Up to 300 videos are listed.</td></tr>
@@ -253,6 +260,7 @@ directory = 'example'</pre>
         <h3>Nothing is detected</h3>
         <ul>
           <li>Start playing the video and skip ads — many sites only load the real video when it plays.</li>
+          <li>If the video appears but your preferred resolution is missing, click <strong>Find qualities</strong> above the video list when available.</li>
           <li>Click <strong>No video?</strong> → <strong>Force detection</strong> to reload the page with a fresh cache.</li>
           <li>Click <strong>Scan page with yt-dlp</strong> to let the helper analyse the page directly.</li>
         </ul>

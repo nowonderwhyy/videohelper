@@ -2,6 +2,21 @@
 
 All notable changes to **VideoHelper** are documented in this file.
 
+## [1.2.0] — 2026-12-23
+
+### Finding and selecting quality
+- The picker groups the direct files a player advertises, even in embedded frames. A page can play 480p while VideoHelper downloads its 1080p version.
+- **Find qualities** checks Video.js and JW Player sources on demand and falls back to a fresh yt-dlp page analysis. It can use the original Video.js settings when the player reports only its active file.
+- HLS detection distinguishes playlists served from one endpoint with different queries. DASH handles XML namespace prefixes. The picker recognises more frame rates, codecs and formats with missing codec names.
+- Explicit height selections stay at the chosen resolution. Download, Copy URL and Retry follow the selected direct file, even when the picker changes.
+
+### Performance and reliability
+- Uncapped downloads use a larger initial read buffer and reduce yt-dlp progress overhead. Playlist downloads respect the tighter of the global and site speed limits.
+- Missing stream segments cause a retryable failure. Recovery restarts a damaged stream when its resume data is unreliable.
+- Rapid clicks on the same download queue one job. Different resolutions started together keep separate filenames.
+- Late manifest responses no longer populate a new page. Manifest detection survives service worker restarts, and direct video files can share a folder with a playlist.
+- Alternate sources use scoped cookies and referrers. Protected formats are excluded from mixed quality lists, and single-file DRM results are flagged.
+
 ## [1.1.0] — 2026-10-29
 
 ### Speed
