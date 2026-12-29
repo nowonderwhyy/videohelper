@@ -4,37 +4,19 @@
 
 import { state, getTab, broadcast, sendPreview, readyPromise } from './state.js';
 import { native } from './native.js';
-import { collectPageInfo, playerSourceLists, sourceHeight, urlHeight } from './sources.js';
+import { classify, AUDIO_EXT, declaredSource, pageUrl, watchLink } from './media-types.js';
+import { collectPageInfo, sourceHeight, sourceLabel, urlHeight } from './sources.js';
+import { MAX_LINKS, mergeDeepPlan, planScan, readPlayerLists, readScanFrames } from './page-scan.js';
+import { readScanEvidence } from './scan-evidence.js';
+import { countScan, noteScanError, qualityHint, scanDetails, scanReport } from './scan-details.js';
+import { isLinkTab, linkTabResponses, markRateLimit } from './link-tab.js';
+import { linkProbeQuality, noExtractor, readLinkedPage } from './link-scan.js';
+import { checkingAll, startQueue, stopQueue, untilStopped } from './scan-batch.js';
 import { isHlsMaster, parseHlsMaster, parseHlsMedia, parseDash, hlsVariants, dashVariants, probeVariants, pickVariant, estimatedBytes } from './manifests.js';
-import { hashString, hostnameOf, canFindQualities, mediaHeaders } from '../lib/util.js';
+import { hashString, hostnameOf, canFindQualities, isRestrictedUrl, mediaHeaders } from '../lib/util.js';
 import { parseSmartnaming, findRule, applySmartnaming, sanitizeFilename, sanitizeSubdir, DEFAULT_SMARTNAMING_SOURCE } from '../lib/smartnaming.js';
 
 // ---- Classification -----------------------------------------------------------
-
-const HLS_TYPES = new Set(['application/vnd.apple.mpegurl', 'application/x-mpegurl', 'audio/mpegurl', 'audio/x-mpegurl', 'application/mpegurl', 'vnd.apple.mpegurl']);
-const DASH_TYPES = new Set(['application/dash+xml']);
-const SEGMENT_TYPES = new Set(['video/mp2t', 'video/iso.segment', 'audio/mp2t', 'video/vnd.dlna.mpeg-tts', 'audio/aac', 'text/vtt']);
-const MEDIA_EXT = /\.(mp4|m4v|webm|mkv|mov|flv|avi|wmv|3gp|ogv|mp3|m4a|ogg|oga|opus|wav|flac)$/i;
-const SEGMENT_EXT = /\.(ts|m4s|m4f|m4v_\d+|cmfv|cmfa|aac|vtt|webvtt|key|srt|ttml|dfxp)$/i;
-const CT_EXT = {
-  'video/mp4': 'mp4', 'video/webm': 'webm', 'video/x-matroska': 'mkv', 'video/quicktime': 'mov', 'video/x-flv': 'flv',
-  'video/x-msvideo': 'avi', 'video/x-ms-wmv': 'wmv', 'video/3gpp': '3gp', 'video/ogg': 'ogv', 'audio/mpeg': 'mp3',
-  'audio/mp3': 'mp3', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/ogg': 'ogg', 'audio/opus': 'opus', 'audio/webm': 'webm',
-  'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/flac': 'flac', 'audio/x-flac': 'flac',
-};
-const AUDIO_EXT = new Set(['mp3', 'm4a', 'ogg', 'oga', 'opus', 'wav', 'flac']);
-
-// Ad / tracking / segment hosts we never report.
-const BLOCKED_HOSTS = [
-  'googlevideo.com', 'doubleclick.net', 'googlesyndication.com', '2mdn.net', 'imasdk.googleapis.com', 'googleadservices.com',
-  'adnxs.com', 'advertising.com', 'moatads.com', 'spotxchange.com', 'springserve.com', 'teads.tv', 'innovid.com', 'tremorhub.com',
-  'adsrvr.org', 'serving-sys.com', 'flashtalking.com', 'jwpltx.com', 'scorecardresearch.com', 'amazon-adsystem.com', 'adform.net',
-  'smartadserver.com', 'pubmatic.com', 'rubiconproject.com', 'criteo.com', 'outbrain.com', 'taboola.com',
-];
-
-function isBlockedHost(host) {
-  return BLOCKED_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
-}
 
 // Pages yt-dlp handles better than network sniffing (titles, separate audio/video, signatures).
 const PROBE_SITES = [
@@ -123,34 +105,6 @@ function header(details, name) {
 
 // ---- Response sniffing ---------------------------------------------------------
 
-function classify(details) {
-  let u;
-  try {
-    u = new URL(details.url);
-  } catch {
-    return null;
-  }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-  if (isBlockedHost(u.hostname)) return null;
-  const ct = header(details, 'content-type').split(';')[0].trim().toLowerCase();
-  let path = u.pathname;
-  try { path = decodeURIComponent(path); } catch {} // A literal % should not break MIME detection.
-  path = path.toLowerCase();
-  if (HLS_TYPES.has(ct) || path.endsWith('.m3u8') || path.endsWith('.m3u')) return { type: 'hls', ct };
-  if (DASH_TYPES.has(ct) || path.endsWith('.mpd')) return { type: 'dash', ct };
-  if (SEGMENT_TYPES.has(ct) || SEGMENT_EXT.test(path)) return null;
-  // Byte-range fragment URLs (Facebook/Instagram DASH, YouTube) are not whole files.
-  if (/[?&](bytestart|byteend|range)=/i.test(u.search)) return null;
-  if (/\/(seg|segment|frag|fragment|chunk)[-_]?\d+/i.test(path) && !MEDIA_EXT.test(path)) return null;
-  const extMatch = MEDIA_EXT.exec(path);
-  const isOctet = ct === '' || ct.includes('octet-stream') || ct === 'binary/octet-stream';
-  if ((ct.startsWith('video/') || ct.startsWith('audio/')) && !ct.includes('mpegurl')) {
-    return { type: 'http', ct, ext: CT_EXT[ct] || extMatch?.[1]?.toLowerCase() || (ct.startsWith('audio') ? 'mp3' : 'mp4') };
-  }
-  if (extMatch && isOctet) return { type: 'http', ct, ext: extMatch[1].toLowerCase() };
-  return null;
-}
-
 function totalSize(details) {
   const cr = header(details, 'content-range');
   const m = /\/(\d+)\s*$/.exec(cr);
@@ -186,15 +140,31 @@ function manifestKey(url) {
 // survive service-worker restarts and a Set serialized by Chrome becomes {}.
 const detections = new WeakMap();
 function pageDetection(tab) {
-  if (!detections.has(tab)) detections.set(tab, { pending: new Set(), fetches: new Map() });
+  if (!detections.has(tab)) detections.set(tab, { pending: new Map(), fetches: new Map() });
   return detections.get(tab);
 }
 
 async function onResponse(details) {
   if (details.tabId < 0) return; // our own requests and service workers
+  if (details.type === 'main_frame' && details.statusCode === 429) markRateLimit(details.tabId);
   if (details.statusCode !== 200 && details.statusCode !== 206) return;
-  const c = classify(details);
+  const c = classify(details.url, header(details, 'content-type'));
   if (!c) return;
+  const buffered = linkTabResponses(details.tabId);
+  if (buffered) {
+    // Keep only document-scoped candidates, including extensionless stream
+    // endpoints. Do not create a second tab's cards or enqueue previews.
+    if (buffered.length >= 96 || details.url.length > 8192 || (details.method && details.method !== 'GET')) return;
+    const blob = c.type === 'http' && details.type === 'xmlhttprequest' && details.method === 'GET' &&
+      details.statusCode === 200 && c.ct.startsWith('video/') && !header(details, 'content-range');
+    if (c.type === 'http' && ((!blob && !['media', 'main_frame', 'sub_frame'].includes(details.type)) ||
+        AUDIO_EXT.has(c.ext) || c.ct.startsWith('audio/'))) return;
+    const { frameId, documentId, url } = details;
+    if (!buffered.some(r => r.url === url && r.frameId === frameId && r.documentId === documentId && r.blob === blob)) {
+      buffered.push({ frameId, documentId, url, type: c.ct, blob });
+    }
+    return;
+  }
   await readyPromise;
   const headers = requestHeaders.get(details.requestId) || {};
   let tabInfo;
@@ -225,14 +195,17 @@ async function onResponse(details) {
   };
 
   if (c.type === 'http') {
+    // Even a very small tweet_video file is an entire animation.
+    if (isXPage(tab.url) && xGifId(details.url)) {
+      return addXGif(tab, details.url, { ...base, size: totalSize(details) });
+    }
     base.direct_file = ['media', 'main_frame', 'sub_frame'].includes(details.type) &&
       !/\/(?:init|(?:seg(?:ment)?|frag(?:ment)?|chunk)[-_]?\d+)[-_.]/i.test(new URL(details.url).pathname);
     if (!base.direct_file && underManifestDir(tab, details.url)) return;
     return addHttpMedia(tab, details, c, base);
   }
   registerManifestDir(tab, details.url);
-  if (c.type === 'hls') return addHlsMedia(tab, details.url, base);
-  if (c.type === 'dash') return addDashMedia(tab, details.url, base);
+  return addManifest(tab, details.url, c.type, base);
 }
 
 // Segments are often .mp4/.m4v requests under a manifest directory. The
@@ -273,6 +246,67 @@ function httpHash(tab, frameId, url) {
   return hashString(`${tab.id}|http|${frameId}|${normalizeHttpKey(url)}`);
 }
 
+export function isXPage(url) {
+  return /^https:\/\/(?:(?:www|mobile)\.)?(?:x|twitter)\.com\//i.test(url);
+}
+
+// The tweet_video path identifies X's GIFs. Regular videos (including short,
+// muted and looping ones) use other paths such as amplify_video or ext_tw_video.
+export function xGifId(url) {
+  return typeof url === 'string' && url.length <= 8192 &&
+    /^https:\/\/video\.twimg\.com\/tweet_video\/([\w-]{1,128})\.mp4(?:\?[^\s#]*)?$/.exec(url)?.[1];
+}
+
+// One card per GIF, whether the network, a cached player or a post analysis
+// found it first. Never give an X page's cookies to the media CDN.
+function addXGif(tab, url, info = {}) {
+  const id = xGifId(url);
+  const hash = hashString(`${tab.id}|x-gif|${id}`);
+  let media = tab.media.get(hash);
+  if (!media) {
+    media = newMedia(hash, {
+      tab_id: tab.id, frame_id: info.frame_id || 0, incognito: tab.incognito,
+      page_url: info.page_url || tab.url, type: 'http', direct_file: true, gif: true, scanned: !!info.scanned,
+      url, extension: 'mp4', mime: 'video/mp4', title: `X GIF - ${id}`,
+      headers: { 'User-Agent': navigator.userAgent, Referer: 'https://x.com/' },
+      variants: [{ label: 'mp4', url, extension: 'mp4', demuxer: 'mp4', format: null }],
+    });
+  }
+  const v = media.variants[0];
+  if (info.headers) {
+    media.scanned = false;
+    media.headers = info.headers;
+    media.cookie_header = info.cookie_header;
+    media.url = v.url = url;
+  }
+  if (info.size) media.size = v.size = info.size;
+  if (info.duration) media.duration = info.duration;
+  if (info.protected) media.has_drm = true;
+  if (info.height) {
+    v.height = info.height;
+    v.width = info.width;
+    v.label = `${v.height}p`;
+  }
+  if (info.poster?.startsWith(`https://pbs.twimg.com/tweet_video_thumb/${id}.`)) media.thumbnail_url = info.poster;
+  const post = isXPage(info.post) && /^\/(\w{1,15})\/status\/(\d+)(?:\/|$)/.exec(new URL(info.post).pathname);
+  if (post) {
+    media.title = `X GIF - @${post[1]} - ${id}`;
+    media.post_id = post[2];
+    media.page_url = info.post;
+  }
+  if (info.from_link) {
+    media.from_link = true;
+    media.dismissed = false;
+    media.page_url = info.page_url;
+  }
+  if (!tab.media.has(hash)) addMedia(tab, media);
+  else {
+    applyNaming(tab, media);
+    broadcast();
+  }
+  return media;
+}
+
 function addHttpMedia(tab, details, c, base) {
   const size = totalSize(details);
   const minBytes = (state.settings.min_file_size_kb || 0) * 1024;
@@ -282,6 +316,12 @@ function addHttpMedia(tab, details, c, base) {
     m.type === 'http' && m.frame_id === base.frame_id && m.variants.some(v => v.url === details.url));
   if (existing) {
     if (base.direct_file) existing.direct_file = true;
+    if (existing.scanned && existing.url === details.url) {
+      // Only the actual request for this exact file can supply its cookies.
+      Object.assign(existing, { scanned: false, headers: base.headers, cookie_header: base.cookie_header });
+      scheduleEnrich(tab.id);
+      queuePreview(existing);
+    }
     const variant = existing.variants.find(v => v.url === details.url) ||
       existing.variants.find(v => v.url === existing.url);
     if (variant && variant.url !== existing.url && !variant.playing) scheduleEnrich(tab.id);
@@ -306,12 +346,42 @@ function addHttpMedia(tab, details, c, base) {
   addMedia(tab, media);
 }
 
+// A page can call any resource a playlist. Cap even chunked responses, and
+// never follow a redirect or send cross-site cookies on a speculative read.
+async function readDeclaredManifest(url, { frame_url: frameUrl, incognito }, scan) {
+  if (!pageUrl(url, frameUrl)) throw new Error('Unsupported playlist address.');
+  const sameOrigin = new URL(frameUrl).origin === new URL(url).origin;
+  const res = await fetch(url, {
+    credentials: sameOrigin && !incognito ? 'include' : 'omit', redirect: 'error', cache: 'no-store',
+    signal: scan?.signal ? AbortSignal.any([scan.signal, AbortSignal.timeout(6000)]) : AbortSignal.timeout(6000),
+  });
+  // An optional child playlist can be refused even when the master is
+  // usable. Record the limit here, before that optional error is handled.
+  if (res.status === 429 && scan) noteScanError(scan.stats, 'HTTP 429');
+  if (!res.ok || !res.body) throw new Error('Playlist unavailable (HTTP ' + res.status + ').');
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '', bytes = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) return { text: text + decoder.decode(), finalUrl: res.url || url };
+    bytes += value.byteLength;
+    if (bytes > 2 * 1024 * 1024) {
+      await reader.cancel();
+      throw new Error('Playlist is too large to scan.');
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
 async function fetchManifest(url, base, detection) {
   const inflight = detection.fetches;
-  if (inflight.has(url)) return inflight.get(url);
+  const key = base.scanned ? base.frame_url + '|' + url : url;
+  if (inflight.has(key)) return inflight.get(key);
   const p = (async () => {
     const ruleId = await addHeaderRule(url, base.headers);
     try {
+      if (base.scanned) return await readDeclaredManifest(url, base, detection.scan);
       const res = await fetch(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(12_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
@@ -320,8 +390,8 @@ async function fetchManifest(url, base, detection) {
       if (ruleId) chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
     }
   })();
-  inflight.set(url, p);
-  const expire = () => setTimeout(() => inflight.delete(url), 2000);
+  inflight.set(key, p);
+  const expire = () => base.scanned ? inflight.delete(key) : setTimeout(() => inflight.delete(key), 2000);
   p.then(expire, expire); // finally() would leave an unhandled rejection on a 403.
   return p;
 }
@@ -369,7 +439,7 @@ function markChildren(tab, urls) {
   // Remove media entries already added for those child playlists.
   let changed = false;
   for (const [hash, m] of tab.media) {
-    if ((m.type === 'hls' || m.type === 'dash') && !m.is_master && isChildOfMaster(tab, m.url)) {
+    if (!m.scan_link && (m.type === 'hls' || m.type === 'dash') && !m.is_master && isChildOfMaster(tab, m.url)) {
       tab.media.delete(hash);
       changed = true;
     }
@@ -377,114 +447,138 @@ function markChildren(tab, urls) {
   if (changed) broadcast();
 }
 
-async function addHlsMedia(tab, url, base) {
-  if (isChildOfMaster(tab, url)) return;
-  const hash = hashString(`${tab.id}|hls|${manifestKey(url)}`);
+function knownManifest(tab, hash, base) {
+  const media = tab.media.get(hash);
+  if (!media) return false;
+  const observed = media.scanned && !base.scanned;
+  if (observed) {
+    Object.assign(media, base, { scanned: false });
+    if (!media.manifest_error) queuePreview(media);
+  }
+  // Refresh scan-only manifests on a rescan. A real player request may
+  // also supply the credentials missing on an unsuccessful scan.
+  if (media.dismissed || media.has_drm) return true;
+  if (base.scanned && media.scanned) return false;
+  return !(observed && media.manifest_error);
+}
+
+async function addManifest(tab, url, type, base) {
+  if (type === 'hls' && isChildOfMaster(tab, url)) return;
+  const hash = hashString([tab.id, type, manifestKey(url)].join('|'));
   const detection = pageDetection(tab);
-  if (tab.media.has(hash) || detection.pending.has(hash)) return;
-  detection.pending.add(hash);
+  const pending = detection.pending.get(hash);
+  if (pending) {
+    if (pending.scanned && !base.scanned) pending.observed = base;
+    return pending.promise;
+  }
+  if (knownManifest(tab, hash, base)) return;
+  const load = type === 'hls' ? addHlsMedia : addDashMedia;
+  const task = { scanned: base.scanned, promise: load(tab, url, base, hash, detection) };
+  detection.pending.set(hash, task);
   try {
-    let text, finalUrl;
-    try {
-      ({ text, finalUrl } = await fetchManifest(url, base, detection));
-    } catch (e) {
-      // Can't read it from here (403, tokens...). Still list it: yt-dlp may manage with cookies/headers.
-      await new Promise((r) => setTimeout(r, 1500));
-      if (detections.get(tab) !== detection || isChildOfMaster(tab, url)) return;
-      addMedia(tab, newMedia(hash, { ...base, type: 'hls', url, variants: [{ label: 'hls', format: null, demuxer: 'hls' }], manifest_error: String(e.message || e) }));
-      return;
-    }
-    if (detections.get(tab) !== detection || !text.trim().startsWith('#EXTM3U')) return;
-    if (isHlsMaster(text)) {
-      const master = parseHlsMaster(text, finalUrl);
-      markChildren(tab, [...master.variants.map((v) => v.url), ...master.audio.map((a) => a.url), ...master.subtitles.map((s) => s.url)]);
-      let info = { duration: 0, live: false, drm: master.drm };
-      const variants = hlsVariants(master);
-      const probeVariant = variants[pickVariant(variants, state.settings.preferred_quality)];
-      if (probeVariant) {
-        try {
-          const headers = mediaHeaders(base.headers, url, probeVariant.url);
-          const child = await fetchManifest(probeVariant.url, { headers }, detection);
-          if (child.text.trim().startsWith('#EXTM3U')) {
-            info = parseHlsMedia(child.text);
-            info.drm = info.drm || master.drm;
-          }
-        } catch {}
-      }
-      if (detections.get(tab) !== detection) return;
-      if (!info.live && info.duration) {
-        for (const v of variants) v.size = estimatedBytes(info.duration, v.bandwidth);
-      }
-      if (!variants.length) return;
-      const subtitles = [...new Set(master.subtitles.map((s) => s.language).filter(Boolean))];
-      addMedia(tab, newMedia(hash, {
-        ...base,
-        type: 'hls',
-        url,
-        is_master: true,
-        duration: info.live ? null : info.duration,
-        live: info.live,
-        has_drm: info.drm,
-        subtitles,
-        audio_tracks: [...new Set(master.audio.map((a) => a.language || a.name).filter(Boolean))],
-        variants,
-      }));
-    } else {
-      const info = parseHlsMedia(text);
-      if (!info.segments) return;
-      if (!info.live && info.duration < 2) return;
-      // Give a master playlist that is still being fetched a moment to claim this one.
-      await new Promise((r) => setTimeout(r, 1500));
-      if (detections.get(tab) !== detection || isChildOfMaster(tab, url) || isChildOfMaster(tab, finalUrl)) return;
-      // A master playlist referencing this one may arrive later; markChildren will clean up.
-      addMedia(tab, newMedia(hash, {
-        ...base,
-        type: 'hls',
-        url,
-        duration: info.live ? null : info.duration,
-        live: info.live,
-        has_drm: info.drm,
-        variants: [{ label: 'hls', height: null, size: null, format: null, demuxer: 'hls' }],
-      }));
-    }
+    await task.promise;
   } finally {
     detection.pending.delete(hash);
+  }
+  if (task.observed && detections.get(tab) === detection) await addManifest(tab, url, type, task.observed);
+}
+
+async function addHlsMedia(tab, url, base, hash, detection) {
+  let text, finalUrl;
+  try {
+    ({ text, finalUrl } = await fetchManifest(url, base, detection));
+  } catch (e) {
+    // Can't read it from here (403, tokens...). Still list it: yt-dlp may manage with cookies/headers.
+    if (!base.scanned) await new Promise((r) => setTimeout(r, 1500));
+    if (detections.get(tab) !== detection || isChildOfMaster(tab, url)) return;
+    addMedia(tab, newMedia(hash, { ...base, type: 'hls', url, variants: [{ label: 'hls', format: null, demuxer: 'hls' }], manifest_error: String(e.message || e) }));
+    return;
+  }
+  if (detections.get(tab) !== detection || !text.trim().startsWith('#EXTM3U')) return;
+  if (isHlsMaster(text)) {
+    const master = parseHlsMaster(text, finalUrl);
+    if (base.scanned) {
+      if (master.variants.length + master.audio.length + master.subtitles.length > 256) return;
+      master.variants = master.variants.filter(v => pageUrl(v.url, base.frame_url));
+    }
+    markChildren(tab, [...master.variants.map((v) => v.url), ...master.audio.map((a) => a.url), ...master.subtitles.map((s) => s.url)]);
+    let info = { duration: 0, live: false, drm: master.drm };
+    const variants = hlsVariants(master);
+    const probeVariant = variants[pickVariant(variants, state.settings.preferred_quality)];
+    if (probeVariant && !master.drm) {
+      try {
+        const headers = mediaHeaders(base.headers, url, probeVariant.url);
+        const child = await fetchManifest(probeVariant.url, { ...base, headers }, detection);
+        if (child.text.trim().startsWith('#EXTM3U')) {
+          info = parseHlsMedia(child.text);
+          info.drm = info.drm || master.drm;
+        }
+      } catch {}
+    }
+    if (detections.get(tab) !== detection) return;
+    if (!info.live && info.duration) {
+      for (const v of variants) v.size = estimatedBytes(info.duration, v.bandwidth);
+    }
+    if (!variants.length) return;
+    const subtitles = [...new Set(master.subtitles.map((s) => s.language).filter(Boolean))];
+    addMedia(tab, newMedia(hash, {
+      ...base,
+      type: 'hls',
+      url,
+      is_master: true,
+      duration: info.live ? null : info.duration,
+      live: info.live,
+      has_drm: info.drm,
+      subtitles,
+      audio_tracks: [...new Set(master.audio.map((a) => a.language || a.name).filter(Boolean))],
+      variants,
+    }));
+  } else {
+    const info = parseHlsMedia(text);
+    if (!info.segments) return;
+    if (!info.live && info.duration < 2) return;
+    // Give a master playlist that is still being fetched a moment to claim this one.
+    if (!base.scanned) await new Promise((r) => setTimeout(r, 1500));
+    if (detections.get(tab) !== detection || isChildOfMaster(tab, url) || isChildOfMaster(tab, finalUrl)) return;
+    // A master playlist referencing this one may arrive later; markChildren will clean up.
+    addMedia(tab, newMedia(hash, {
+      ...base,
+      type: 'hls',
+      url,
+      duration: info.live ? null : info.duration,
+      live: info.live,
+      has_drm: info.drm,
+      variants: [{ label: 'hls', height: null, size: null, format: null, demuxer: 'hls' }],
+    }));
   }
 }
 
-async function addDashMedia(tab, url, base) {
-  const hash = hashString(`${tab.id}|dash|${manifestKey(url)}`);
-  const detection = pageDetection(tab);
-  if (tab.media.has(hash) || detection.pending.has(hash)) return;
-  detection.pending.add(hash);
+async function addDashMedia(tab, url, base, hash, detection) {
+  let text;
   try {
-    let text;
-    try {
-      ({ text } = await fetchManifest(url, base, detection));
-    } catch (e) {
-      if (detections.get(tab) !== detection) return;
-      addMedia(tab, newMedia(hash, { ...base, type: 'dash', url, variants: [{ label: 'mpd', format: null, demuxer: 'dash' }], manifest_error: String(e.message || e) }));
-      return;
-    }
+    ({ text } = await fetchManifest(url, base, detection));
+  } catch (e) {
     if (detections.get(tab) !== detection) return;
-    const dash = parseDash(text);
-    const variants = dashVariants(dash);
-    if (!variants.length) return;
-    addMedia(tab, newMedia(hash, {
-      ...base,
-      type: 'dash',
-      url,
-      is_master: true,
-      duration: dash.live ? null : dash.duration,
-      live: dash.live,
-      has_drm: dash.drm,
-      subtitles: [...new Set(dash.subtitles.map((s) => s.language).filter(Boolean))],
-      audio_tracks: [...new Set(dash.audio.map((a) => a.language).filter(Boolean))],
-      variants,
-    }));
-  } finally {
-    detection.pending.delete(hash);
+    addMedia(tab, newMedia(hash, { ...base, type: 'dash', url, variants: [{ label: 'mpd', format: null, demuxer: 'dash' }], manifest_error: String(e.message || e) }));
+    return;
   }
+  if (detections.get(tab) !== detection) return;
+  const dash = parseDash(text);
+  if (base.scanned && dash.video.length + dash.audio.length + dash.subtitles.length > 256) return;
+  const variants = dashVariants(dash);
+  if (!variants.length) return;
+  addMedia(tab, newMedia(hash, {
+    ...base,
+    type: 'dash',
+    url,
+    is_master: true,
+    duration: dash.live ? null : dash.duration,
+    live: dash.live,
+    has_drm: dash.drm,
+    subtitles: [...new Set(dash.subtitles.map((s) => s.language).filter(Boolean))],
+    audio_tracks: [...new Set(dash.audio.map((a) => a.language).filter(Boolean))],
+    variants,
+  }));
 }
 
 function newMedia(hash, fields) {
@@ -513,9 +607,27 @@ function newMedia(hash, fields) {
 }
 
 function addMedia(tab, media) {
+  const prev = tab.media.get(media.hash);
+  if (prev && media.scanned && (media.type === 'hls' || media.type === 'dash')) {
+    if (prev.dismissed || prev.has_drm || (media.manifest_error && !prev.manifest_error)) return;
+    media.discovered_at = prev.discovered_at;
+    if (prev.user_selected) {
+      const chosen = prev.variants[prev.selected];
+      const index = media.variants.findIndex(v => v.label === chosen?.label && v.codecs === chosen?.codecs);
+      if (index >= 0) Object.assign(media, { selected: index, user_selected: true });
+    }
+  }
+  if (media.scanned && !media.manifest_error && (media.type === 'hls' || media.type === 'dash')) {
+    registerManifestDir(tab, media.url);
+  }
+  if (prev?.user_renamed && (prev.manifest_error || media.scanned)) {
+    media.filename = prev.filename;
+    media.user_renamed = true;
+  }
   tab.media.set(media.hash, media);
   applyNaming(tab, media);
   broadcast();
+  if (media.scanned) return; // The scan already read this document. Do not fetch unplayed files for previews.
   scheduleEnrich(tab.id);
   queuePreview(media);
 }
@@ -564,6 +676,7 @@ export async function probePage(tabId, url, { force = false, refresh = false, qu
   broadcast();
   try {
     const cookies = await cookiesFor([url], tab.incognito, tabId);
+    if (tab.probe !== probe) return;
     const result = await native.request('probe', { url, cookies, refresh, headers: { 'User-Agent': navigator.userAgent, Referer: url } }, 120_000);
     // The user may have navigated away while we were waiting.
     if (tab.probe !== probe || (tab.url && stripHash(tab.url) !== stripHash(url))) return;
@@ -588,12 +701,24 @@ export async function probePage(tabId, url, { force = false, refresh = false, qu
 }
 
 // Media from a yt-dlp analysis: of the page, or of a link pasted in the panel (fromLink).
-function addProbeMedia(tab, url, result, { fromLink = false } = {}) {
+function addProbeMedia(tab, url, result, { fromLink = false, scanned = false } = {}) {
   const variants = probeVariants(result);
   const hash = hashString(`${tab.id}|ytdlp|${result.webpage_url || url}`);
   // Replace previous probe results (not pasted links), but keep what the user chose for this same video.
   const prev = tab.media.get(hash);
-  if (!fromLink) for (const [h, m] of tab.media) if (m.type === 'ytdlp' && !m.from_link) tab.media.delete(h);
+  if (!fromLink && !scanned) for (const [h, m] of tab.media) {
+    if (m.type === 'ytdlp' && !m.from_link && !m.scanned) tab.media.delete(h);
+  }
+  if (scanned && prev && !prev.scanned) {
+    prev.dismissed = false;
+    return prev;
+  }
+  if (!result.has_drm && !result.is_live && (isXPage(url) || xGifId(url)) && xGifId(result.gif_url)) {
+    return addXGif(tab, result.gif_url, {
+      page_url: url, post: url, from_link: fromLink, poster: result.thumbnail, scanned,
+      duration: result.duration, height: variants[0]?.height, width: variants[0]?.width,
+    });
+  }
   const audioOnly = variants.length === 1 && variants[0].audio_only;
   const media = newMedia(hash, {
     tab_id: tab.id,
@@ -613,6 +738,7 @@ function addProbeMedia(tab, url, result, { fromLink = false } = {}) {
     incognito: tab.incognito,
     variants,
     from_link: fromLink,
+    scanned,
   });
   if (prev) {
     const label = prev.variants[prev.selected]?.label;
@@ -686,20 +812,22 @@ export async function listPlaylist(tabId, url, { force = false, refresh = false,
   if (last?.status === 'running' && Date.now() - last.at < 160_000) return;
   if (!refresh && (tab.playlists || []).some((p) => p.key === key && p.source === 'page')) return;
   if (!refresh && !force && last?.status === 'error') return;
-  tab.listing = { key, status: 'running', at: Date.now() };
+  const listing = tab.listing = { key, status: 'running', at: Date.now() };
   if (solo) tab.probe = { url, status: 'running', error: null };
   broadcast();
   try {
     const cookies = await cookiesFor([url], tab.incognito, tabId);
+    if (tab.listing !== listing) return;
     const result = await native.request('probe_playlist', { url, cookies, refresh, headers: { 'User-Agent': navigator.userAgent, Referer: url } }, 150_000);
-    if (tab.url && playlistKey(tab.url) !== key) return; // the tab moved on to another page
+    if (tab.listing !== listing || (tab.url && playlistKey(tab.url) !== key)) return;
     tab.listing = { key, status: 'done', at: Date.now() };
     if (solo) tab.probe = { url, status: 'done', error: null };
     if (result.is_playlist) setPlaylist(tab, playlistFrom(tab, url, result, 'page'));
     else if (solo) addProbeMedia(tab, url, result);
   } catch (e) {
+    if (tab.listing !== listing) return;
     const error = helperError(e);
-    if (tab.listing?.key === key) tab.listing = { key, status: 'error', at: Date.now(), error };
+    tab.listing = { key, status: 'error', at: Date.now(), error };
     if (solo && tab.probe?.url === url) tab.probe = { url, status: 'error', error };
   }
   broadcast();
@@ -760,6 +888,10 @@ function stripHash(u) {
   return i < 0 ? u : u.slice(0, i);
 }
 
+function routeKey(url) {
+  return /#!?\//.test(url) ? url : stripHash(url);
+}
+
 export async function cookiesFor(urls, incognito, tabId) {
   let storeId;
   if (incognito) {
@@ -791,6 +923,11 @@ export async function cookiesFor(urls, incognito, tabId) {
 
 let smartnaming = null;
 
+function pageSelectors(tab) {
+  const selector = smartnaming && findRule(smartnaming, tab.url).selector;
+  return selector ? [selector] : [];
+}
+
 export async function loadSmartnaming() {
   const { smartnaming_source } = await chrome.storage.local.get('smartnaming_source');
   const res = parseSmartnaming(smartnaming_source || DEFAULT_SMARTNAMING_SOURCE);
@@ -804,14 +941,15 @@ export async function loadSmartnaming() {
 function applyNaming(tab, media) {
   if (!smartnaming) return;
   const rule = findRule(smartnaming, media.page_url || tab.url || '');
-  // A pasted link has nothing to do with the page open in the tab.
-  const page = (!media.from_link && tab.page) || {};
-  const docTitle = media.from_link ? media.title || '' : page.title || tab.title || '';
+  // A linked video has its own title, unrelated to the gallery document.
+  const linked = media.from_link || media.scan_link;
+  const page = (!linked && tab.page) || {};
+  const docTitle = linked ? media.page_title || media.title || '' : page.title || tab.title || '';
   const res = applySmartnaming(rule, {
     title: rule.force_doc_title ? docTitle : media.title || docTitle,
     doc_title: docTitle,
     hostname: hostnameOf(media.page_url || tab.url),
-    selector_text: rule.selector ? page.selectors?.[rule.selector] ?? null : null,
+    selector_text: rule.selector ? (linked ? media.link_selector?.[rule.selector] : page.selectors?.[rule.selector]) ?? null : null,
   });
   if (!media.user_renamed) media.filename = res.basename || sanitizeFilename(fallbackName(media));
   media.subdir = res.subdir ? sanitizeSubdir(res.subdir) : '';
@@ -870,11 +1008,23 @@ function separatePlayers(tab, frameId, players) {
 function matchPlayer(tab, frameId, player, active, apiList) {
   const current = stripHash(player.current);
   if (!/^https?:/i.test(current)) return;
-  const videos = [...tab.media.values()].filter(m => m.type === 'http' && !m.audio_source &&
+  if (!frameId && isXPage(tab.url) && xGifId(current)) {
+    addXGif(tab, current, player);
+    return;
+  }
+  const videos = [...tab.media.values()].filter(m => m.type === 'http' && !m.gif && !m.audio_source &&
     (m.frame_id || 0) === frameId && m.page_url === tab.url);
   const media = videos.find(m => stripHash(m.url) === current) ||
     videos.find(m => m.variants.some(v => v.url === current));
   if (!media) return;
+  const sources = [...player.sources, ...(apiList || [])].map(s => declaredSource(s, current));
+  mergeDirect(tab, videos, media, player, current, active, sources, { apiList });
+}
+
+// The network path needs a current URL. A manual scan can also merge a
+// declared list while currentSrc is still empty. Only the former is marked
+// as the source selected by the player.
+function mergeDirect(tab, videos, media, player, current, active, sources, { apiList, scan = false, deep = false }) {
   media.direct_file = true;
   if (player.protected) {
     media.has_drm = true;
@@ -886,33 +1036,41 @@ function matchPlayer(tab, frameId, player, active, apiList) {
   // Rebuild declarations on each pass so a refreshed signature replaces its
   // expired URL. Keep manual API results during ordinary DOM-only scans.
   const variants = new Map([...previous].filter(([url, v]) =>
-    url === current || (!active.has(url) && (url === stripHash(media.url) || (v.from_api && !apiList)))));
-  const declared = [...player.sources, ...(apiList || [])];
-  for (const [index, source] of declared.entries()) {
-    if (typeof source?.url !== 'string' || source.url.length > 8192 || typeof source.type !== 'string') continue;
-    const url = stripHash(source.url);
-    if (url !== current && active.has(url)) continue;
-    const mime = source.type.includes('/') ? source.type.slice(0, 80) : '';
-    const c = classify({ url, responseHeaders: [{ name: 'content-type', value: mime }] });
-    if (c?.type !== 'http' || AUDIO_EXT.has(c.ext) || c.ct.startsWith('audio/')) continue;
-    const u = new URL(url);
-    if (u.username || u.password || (current.startsWith('https:') && u.protocol !== 'https:')) continue;
-    const height = sourceHeight(source.labels) || urlHeight(url);
-    if (!height && !variants.has(url)) continue;
+    url === current || (!deep && v.from_deep && !active.has(url)) || (!scan && !active.has(url) &&
+      (url === stripHash(media.url) || v.from_scan || (v.from_api && !apiList)))));
+  for (const [index, c] of sources.entries()) {
+    if (c?.type !== 'http') continue;
+    const { url } = c;
+    if (url !== current && url !== media.url && active.has(url)) continue;
+    const height = sourceHeight(c.labels) || urlHeight(url);
+    if (!scan && !height && !variants.has(url)) continue;
     const variant = previous.get(url) || variants.get(url) || { url, extension: c.ext, demuxer: c.ext, size: null, format: null };
-    if (index >= player.sources.length && !variants.has(url)) variant.from_api = true;
+    if (scan) variant.from_scan = true;
+    else if (index >= player.sources.length && !variants.has(url)) variant.from_api = true;
     else if (index < player.sources.length) delete variant.from_api;
+    if (deep) variant.from_deep = true;
     if (height) variant.height = height;
+    else if (scan) variant.quality_name = sourceLabel(c.labels);
     variants.set(url, variant);
   }
+  if (!scan || (!deep && media.deep)) {
+    // Ordinary enrichment may see a renewed signature for an alternative
+    // that was first discovered by the explicit scan.
+    const declared = new Set(sources.map(s => s?.url));
+    for (const [url, v] of variants) {
+      if (!v.from_scan || !v.height || url === current || declared.has(url)) continue;
+      if (sources.some(s => s?.ext === v.extension && variants.get(s.url)?.height === v.height)) variants.delete(url);
+    }
+  }
   const playing = variants.get(current);
-  if (!playing) return;
-  playing.height = player.height || playing.height || urlHeight(current);
-  playing.width = player.width || null;
+  if (playing) {
+    playing.height = player.height || playing.height || urlHeight(current);
+    playing.width = player.width || null;
+  }
   if (player.duration) media.duration = player.duration;
   for (const [url, v] of variants) {
     v.playing = url === current;
-    v.label = v.height ? `${v.height}p` : v.demuxer;
+    v.label = v.height ? `${v.height}p` : v.quality_name || v.demuxer;
     // A player may have already fetched more than one of its sources.
     const duplicate = videos.find(m => m !== media && stripHash(m.url) === url && m.variants.length === 1);
     if (duplicate && !duplicate.has_drm) {
@@ -933,7 +1091,7 @@ function matchPlayer(tab, frameId, player, active, apiList) {
 
 export async function enrichTab(tabId, { checkPlayers = false } = {}) {
   const tab = state.tabs.get(tabId);
-  if (!tab || !tab.media.size) return;
+  if (!tab || (!tab.media.size && !isXPage(tab.url))) return;
   const detection = pageDetection(tab);
   try {
     const t = await chrome.tabs.get(tabId);
@@ -944,16 +1102,12 @@ export async function enrichTab(tabId, { checkPlayers = false } = {}) {
   } catch {
     return;
   }
-  const selectors = [];
-  if (smartnaming) {
-    const rule = findRule(smartnaming, tab.url);
-    if (rule.selector) selectors.push(rule.selector);
-  }
+  const selectors = pageSelectors(tab);
   try {
-    const direct = [...tab.media.values()].filter(m => m.type === 'http' && !m.audio_source && !m.dismissed);
+    const direct = [...tab.media.values()].filter(m => m.type === 'http' && !m.scan_link && !m.audio_source && !m.dismissed);
     const frameIds = [...new Set([0, ...direct.map(m => m.frame_id || 0)])];
     const read = ids => chrome.scripting.executeScript({
-      target: { tabId, frameIds: ids }, func: collectPageInfo, args: [selectors, !!direct.length],
+      target: { tabId, frameIds: ids }, func: collectPageInfo, args: [selectors, !!direct.length || isXPage(tab.url)],
     });
     let results;
     try {
@@ -965,17 +1119,8 @@ export async function enrichTab(tabId, { checkPlayers = false } = {}) {
     if (detections.get(tab) !== detection) return;
     // Data from a page script is untrusted. Only use lists containing the
     // exact currentSrc read separately in the same isolated document.
-    const lists = new Map();
-    if (checkPlayers && direct.length) {
-      const documentIds = results.filter(r => r.result?.players?.length && r.documentId).map(r => r.documentId);
-      if (documentIds.length) {
-        const apis = await chrome.scripting.executeScript({
-          target: { tabId, documentIds }, world: 'MAIN', func: playerSourceLists,
-        }).catch(() => []);
-        if (detections.get(tab) !== detection) return;
-        for (const r of apis) if (Array.isArray(r.result)) lists.set(r.documentId, r.result.slice(0, 24));
-      }
-    }
+    const lists = checkPlayers && direct.length ? await readPlayerLists(tabId, results) : new Map();
+    if (detections.get(tab) !== detection) return;
     // Another active player is never an alternate for this one, even if a
     // source list happens to name its file. Decide this before merging cards.
     const active = new Set(results.flatMap(r => (r.result?.players || []).map(p => stripHash(p.current))));
@@ -996,10 +1141,10 @@ export async function enrichTab(tabId, { checkPlayers = false } = {}) {
   }
   if (detections.get(tab) !== detection) return;
   const page = tab.page || {};
-  const sniffed = [...tab.media.values()].filter((m) => m.type !== 'ytdlp');
+  const sniffed = [...tab.media.values()].filter((m) => m.type !== 'ytdlp' && !m.scan_link);
   for (const m of tab.media.values()) {
-    if (m.from_link) continue;
-    if (m.type !== 'ytdlp' && !m.thumbnail_url) {
+    if (m.from_link || m.scan_link) continue;
+    if (!m.scanned && m.type !== 'ytdlp' && !m.gif && !m.thumbnail_url) {
       m.thumbnail_url = (sniffed.length === 1 && page.posters?.[0]) || page.og_image || page.posters?.[0] || null;
     }
     m.favicon_url = tab.favicon_url || page.icon || null;
@@ -1009,6 +1154,412 @@ export async function enrichTab(tabId, { checkPlayers = false } = {}) {
   broadcast();
 }
 
+// ---- Scan page (explicit, even before the first media request) ---------------------
+
+function scanBase(tab, item, url, multiple) {
+  const ref = item.frameUrl;
+  return {
+    tab_id: tab.id, page_url: tab.url, frame_id: item.frameId, frame_url: ref,
+    incognito: tab.incognito, scanned: true, deep: !!item.deep, favicon_url: tab.favicon_url,
+    page_title: tab.page?.title || tab.title,
+    title: item.title || (multiple ? fallbackName({ url }) : null),
+    thumbnail_url: item.poster || (!multiple && pageUrl(tab.page?.og_image, ref)) || null,
+    headers: mediaHeaders({ 'User-Agent': navigator.userAgent, Referer: ref }, ref, url),
+  };
+}
+
+function addScannedFiles(tab, { groups, protectedUrls }, multiple) {
+  const active = new Set(groups.filter(g => !g.player.hint).map(g => g.anchor.url));
+  const retained = new Set();
+  for (const m of tab.media.values()) {
+    if (protectedUrls.has(m.url)) m.has_drm = true;
+    if (m.has_drm) active.add(m.url);
+  }
+  for (const group of groups) {
+    const { anchor, current, direct, player, frameId } = group;
+    const url = anchor.url;
+    if (isXPage(tab.url) && xGifId(url)) {
+      addXGif(tab, url, { ...player, scanned: true, frame_id: frameId });
+      continue;
+    }
+    const videos = [...tab.media.values()].filter(m => m.type === 'http' && !m.gif && !m.audio_source &&
+      !m.from_link && m.page_url === tab.url);
+    // A meta tag on the parent can repeat a file exposed by its iframe.
+    const repeated = player.hint && videos.find(m => m.variants.some(v => v.url === url));
+    if (repeated) {
+      retained.add(repeated.hash);
+      continue;
+    }
+    const local = videos.filter(m => m.frame_id === frameId);
+    const urls = new Set(direct.map(s => s.url));
+    let media = local.find(m => m.url === url) ||
+      local.find(m => !active.has(m.url) && (urls.has(m.url) || m.variants.some(v => v.url === url))) ||
+      local.find(m => m.scanned && !active.has(m.url) && !retained.has(m.hash) && m.variants.some(v => urls.has(v.url)));
+    if (!media) {
+      const hash = httpHash(tab, frameId, url);
+      media = newMedia(hash, {
+        ...scanBase(tab, group, url, multiple), url, mime: anchor.ct, extension: anchor.ext, direct_file: true,
+        variants: [{ label: anchor.ext, url, extension: anchor.ext, demuxer: anchor.ext, format: null }],
+      });
+    } else if (media.scanned && !urls.has(media.url)) {
+      // The player switched to a former alternative and retired the old base.
+      const hash = httpHash(tab, frameId, url);
+      if (!tab.media.has(hash)) {
+        tab.media.delete(media.hash);
+        state.previews.delete(media.hash);
+        media.hash = hash;
+      }
+      Object.assign(media, scanBase(tab, group, url, multiple), { url, mime: anchor.ct, extension: anchor.ext });
+    }
+    if (group.title) media.title = group.title;
+    if (group.poster) media.thumbnail_url = group.poster;
+    if (group.deep) media.deep = true;
+    mergeDirect(tab, local, media, player, current, active, direct, { scan: true, deep: group.deep });
+    tab.media.set(media.hash, media);
+    retained.add(media.hash);
+    applyNaming(tab, media);
+  }
+  return retained;
+}
+
+const limitedManifest = media => /\bHTTP 429\b/.test(media?.manifest_error || '');
+
+async function scanManifests(tab, manifests, multiple, valid, stats, signal) {
+  const detection = pageDetection(tab);
+  let next = 0;
+  async function worker() {
+    while (valid() && !stats.rateLimited && next < manifests.length) {
+      const item = manifests[next++];
+      const { url, type } = item;
+      const base = scanBase(tab, item, url, multiple);
+      if (item.protected) {
+        const hash = hashString([tab.id, type, manifestKey(url)].join('|'));
+        const prev = tab.media.get(hash);
+        if (prev) prev.has_drm = true;
+        else addMedia(tab, newMedia(hash, { ...base, type, url, has_drm: true, variants: [{ label: type }] }));
+        continue;
+      }
+      await addManifest(tab, url, type, base);
+    }
+  }
+  detection.scan = { stats, signal };
+  try {
+    await Promise.all([worker(), worker(), worker()]);
+  } finally {
+    delete detection.scan;
+  }
+}
+
+function scanOptions({ browser = true, active = true, qualities = false }, valid, stats, progress) {
+  const enabled = () => !!browser && state.settings.browser_link_scan !== false;
+  const playback = () => enabled() && !!active && state.settings.active_player_scan !== false;
+  return {
+    enabled, stats, progress, valid: () => valid() && enabled(),
+    active: playback,
+    qualities: () => playback() && qualities === true && state.settings.quality_option_scan === true,
+  };
+}
+
+export async function discoverPage(tabId, { deep = false, browser, active, qualities } = {}) {
+  const tab = state.tabs.get(tabId);
+  if (!tab || checkingAll(tab.scan) || tab.scan?.status === 'running' || tab.scan?.links.some(l => l.status === 'running')) return;
+  const detection = pageDetection(tab);
+  const stats = scanDetails(deep ? 'deep' : 'page');
+  const scan = tab.scan = { status: 'running', deep, message: 'Checking players and video links…', links: [] };
+  const valid = () => state.tabs.get(tabId) === tab && detections.get(tab) === detection && tab.scan === scan;
+  const options = scanOptions({ browser, active, qualities }, valid, stats, message => {
+    if (valid() && scan.message !== message) { scan.message = message; broadcast(); }
+  });
+  broadcast();
+  try {
+    const info = await chrome.tabs.get(tabId);
+    if (!valid()) return;
+    if (deep && !options.enabled()) {
+      stats.disabled = true;
+      scan.status = 'error';
+      scan.message = 'Enable temporary tabs in Scan options to use Deep scan.';
+      return;
+    }
+    if (isRestrictedUrl(info.url)) {
+      scan.status = 'error';
+      scan.message = 'Open a regular web page to look for videos.';
+      return;
+    }
+    tab.url = info.url;
+    tab.incognito = !!info.incognito;
+    tab.title = info.title || tab.title;
+    const frames = await readScanFrames(tabId, pageSelectors(tab), tab.resourcesSince);
+    if (!valid()) return;
+    const top = frames.find(f => !f.frameId)?.result;
+    if (!frames.some(f => f.result) || (top?.frameUrl && routeKey(top.frameUrl) !== routeKey(tab.url))) {
+      scan.status = 'error';
+      scan.message = 'Couldn’t read this page. Check extension site access and try again.';
+      return;
+    }
+    if (top) {
+      const { players, links, frameUrl, ...page } = top;
+      tab.page = page;
+    }
+    const lists = await readScanEvidence(tabId, frames, stats, { valid });
+    if (!valid()) return;
+    const known = new Set([...tab.media.values()].filter(m => !m.dismissed).flatMap(m =>
+      m.type === 'ytdlp' ? [m.url, m.page_url, m.scan_link] : m.scan_link ? [m.scan_link] : []));
+    const plan = planScan(frames, lists, tab.url, known);
+    countScan(stats, frames, lists, plan);
+    // A positive protection signal also supersedes previously discovered
+    // files in this document, even if the player has since removed its src.
+    const refreshed = new Set(frames.filter(f => f.result?.protected || f.result?.players?.some(p => p.protected))
+      .map(f => pageUrl(f.result.frameUrl, tab.url)).filter(Boolean));
+    if (deep && !stats.protected && options.valid()) {
+      options.progress('Checking a muted copy of the page…');
+      try {
+        const snapshot = await readLinkedPage(tabId, tab.url, options.valid, url => pageSelectors({ url }), options);
+        if (!valid()) return;
+        if (snapshot && options.enabled()) {
+          mergeDeepPlan(plan, snapshot.plan, frames);
+          for (const url of snapshot.readFrames || []) refreshed.add(url);
+          for (const item of [...snapshot.plan.groups, ...snapshot.plan.manifests]) refreshed.add(item.frameUrl);
+          stats.limited ||= plan.limited;
+        }
+      } catch (error) {
+        if (!valid()) return;
+        stats.disabled = !options.enabled();
+        noteScanError(stats, error);
+      }
+    }
+    scan.links = plan.links;
+    scan.limited = plan.limited;
+    const multiple = plan.groups.length + plan.manifests.length > 1;
+    const retained = addScannedFiles(tab, plan, multiple);
+    // Retire expired declarations from documents we could actually read.
+    // Keep observed files, resolved links, dismissals and other frames.
+    const readFrames = new Set(frames.filter(f => f.result).map(f => f.frameId));
+    const advertised = new Set(plan.manifests.map(m => manifestKey(m.url)));
+    if (!plan.limited) for (const [hash, m] of tab.media) {
+      if (!m.scanned || m.type === 'ytdlp' || m.gif || m.from_link || m.scan_link || m.dismissed) continue;
+      if (m.deep ? !refreshed.has(m.frame_url) : !readFrames.has(m.frame_id)) continue;
+      if (m.type === 'http' ? !retained.has(hash) : !advertised.has(manifestKey(m.url))) tab.media.delete(hash);
+    }
+    if (plan.manifests.length) {
+      scan.message = 'Reading stream qualities…';
+      broadcast();
+      await scanManifests(tab, plan.manifests, multiple, valid, stats);
+      if (!valid()) return;
+    }
+    // Only the current page is analysed automatically. Do not crawl a feed,
+    // probe every iframe or duplicate an already running site analysis.
+    const hasVideo = [...tab.media.values()].some(m => !m.from_link && !m.audio_source);
+    if (!hasVideo && !stats.protected && !stats.cancelled && !stats.rateLimited && (!scan.links.length || top?.videos || isProbeSite(tab.url)) &&
+        tab.probe?.status !== 'running' && native.status !== 'missing' &&
+        !tab.playlists?.some(p => p.source === 'page')) {
+      scan.message = 'Checking this page with yt-dlp…';
+      broadcast();
+      clearTimeout(probeTimers.get(tabId));
+      probeTimers.delete(tabId);
+      const probeOptions = { force: true, refresh: true };
+      if (isPlaylistUrl(tab.url) && !showsVideo(tab.url)) await listPlaylist(tabId, tab.url, { ...probeOptions, solo: true });
+      else await probePage(tabId, tab.url, probeOptions);
+      if (!valid()) return;
+      if (tab.probe?.status === 'done') stats.helper = 'ready';
+      else if (tab.probe?.status === 'error') {
+        stats.helper = noExtractor(tab.probe.error) ? 'miss' : 'error';
+        if (stats.helper === 'error' && !stats.issue) noteScanError(stats, tab.probe.error);
+      }
+    }
+    scan.status = 'done';
+    delete scan.message; // The panel summary follows subsequent discoveries and dismissals.
+  } catch (error) {
+    if (!valid()) return;
+    noteScanError(stats, error);
+    scan.status = 'error';
+    scan.message = 'Couldn’t finish scanning. Try again after the page loads.';
+  } finally {
+    if (valid()) {
+      stats.failed ||= scan.status === 'error';
+      const media = [...tab.media.values()].filter(m => !m.from_link && !m.scan_link);
+      scan.diagnostics = scanReport(stats, media, scan.links.length);
+      if (!scan.links.length && !media.some(m => !m.dismissed && !m.audio_source)) {
+        if (stats.protected) scan.hint = 'This player uses protected media.';
+        else if (stats.cancelled) scan.hint = 'The temporary check was cancelled.';
+        else if (stats.issue) scan.hint = stats.issue;
+        else if (stats.labels.size) scan.hint = qualityHint(stats);
+        else if (!deep && options.enabled()) scan.hint = 'No video source found. Try Deep scan to load the player in a muted tab.';
+        else if (deep && stats.players && !stats.active) scan.hint = 'Try enabling muted playback in Scan options.';
+      }
+      broadcast();
+    }
+  }
+}
+
+// Build linked media away from the gallery. Close the temporary tab as soon
+// as we have a snapshot, before fetching any advertised playlists.
+async function linkedMedia(tab, link, options) {
+  const { valid, progress } = options;
+  progress('Checking the player in a muted tab…');
+  const snapshot = await readLinkedPage(tab.id, link.url, valid, url => pageSelectors({ url }), options);
+  if (!snapshot || !valid() || (options.stats.attempts && options.stats.protected)) return {};
+  const { plan, url, title, page } = snapshot;
+  if (!plan.groups.length && !plan.manifests.length) return { embeds: plan.links.filter(l => l.embed) };
+  const stage = {
+    id: tab.id, incognito: tab.incognito, url, title: title || link.title, page,
+    media: new Map(), children: new Set(),
+  };
+  const multiple = plan.groups.length + plan.manifests.length > 1;
+  addScannedFiles(stage, plan, multiple);
+  if (plan.manifests.length) {
+    progress('Reading stream qualities…');
+    await untilStopped(scanManifests(stage, plan.manifests, multiple, valid, options.stats, options.signal), options.signal);
+  }
+  const cards = [...stage.media.values()].filter(m => !limitedManifest(m));
+  if (!cards.length && options.stats.rateLimited) throw new Error('The site rate-limited the request (HTTP 429).');
+  for (const m of cards) m.link_selector = page.selectors;
+  return { cards, declared: snapshot.declared };
+}
+
+function improvesProbe(cards, declared, result) {
+  if (cards.some(m => m.has_drm)) return true;
+  const before = probeVariants(result);
+  return cards.some(m => !m.manifest_error && (m.variants.length > before.length ||
+    (declared && m.variants.length === before.length && !before.some(v => v.height) && m.variants.some(v => v.height))));
+}
+
+// A lazy iframe may exist only as a data attribute. Offer a separate,
+// explicit check for its player, without following recommendations.
+function offerPlayers(scan, link, embeds) {
+  if (link.parent || !embeds?.length) return false;
+  const next = embeds.filter(e => !scan.links.some(l => l.url === e.url))
+    .slice(0, Math.min(4, MAX_LINKS - scan.links.length + 1));
+  if (!next.length) return false;
+  for (const player of next) {
+    player.parent = link.url;
+    player.title = next.length === 1 ? link.title : player.title;
+  }
+  scan.links.splice(scan.links.indexOf(link), 1, ...next);
+  return true;
+}
+
+export function discoverAll(tabId, options = {}) {
+  const tab = state.tabs.get(tabId), scan = tab?.scan;
+  return startQueue(scan, () => state.tabs.get(tabId) === tab && tab.scan === scan, broadcast,
+    (url, job) => checkLink(tabId, url, options, job));
+}
+
+export function stopDiscoverAll(tabId) {
+  stopQueue(state.tabs.get(tabId)?.scan);
+}
+
+export async function discoverLink(tabId, url, options = {}) {
+  const scan = state.tabs.get(tabId)?.scan;
+  if (!scan || checkingAll(scan)) return;
+  if (scan.links.some(link => link.url === url)) delete scan.batch;
+  return checkLink(tabId, url, options);
+}
+
+// Both a single check and the queue may only resolve this snapshot's links.
+async function checkLink(tabId, url, { browser = true, active = true, qualities }, job) {
+  const tab = state.tabs.get(tabId);
+  const scan = tab?.scan;
+  const link = scan?.links.find(l => l.url === url);
+  if (!link || scan.status !== 'done' || scan.links.some(l => l.status === 'running')) return;
+  const valid = () => state.tabs.get(tabId) === tab && tab.scan === scan && !job?.signal.aborted;
+  const stats = scanDetails('link');
+  const resolved = [];
+  let offered = 0;
+  const options = scanOptions({ browser, active, qualities }, valid, stats, message => {
+    if (valid() && link.progress !== message) { link.progress = message; broadcast(); }
+  });
+  options.signal = job?.signal;
+  link.status = 'running';
+  delete scan.diagnostics;
+  delete link.error;
+  broadcast();
+  try {
+    if (isRestrictedUrl(url) || !watchLink(url, tab.url)) throw new Error('Can’t check this address.');
+    let result, quality = 'empty';
+    // HTTP requests never carry the fragment. A client-side watch route
+    // must be rendered to avoid resolving the site's default video instead.
+    if (native.status === 'missing') stats.helper = 'missing';
+    if (!new URL(url).hash && native.status !== 'missing') {
+      const cookies = await cookiesFor([url], tab.incognito, tabId);
+      if (!valid()) return;
+      const ref = new URL(link.frameUrl || tab.url);
+      ref.search = ref.hash = '';
+      const headers = mediaHeaders({ 'User-Agent': navigator.userAgent, Referer: ref.href }, ref.href, url);
+      try {
+        result = await untilStopped(native.request('probe', { url, headers, cookies }, 120_000), options.signal);
+        if (!valid()) return;
+        quality = linkProbeQuality(result);
+        stats.helper = quality === 'empty' ? 'miss' : quality;
+        stats.protected = !!result?.has_drm || !!result?.formats?.some(f => f?.has_drm);
+      } catch (e) {
+        stats.helper = noExtractor(e) ? 'miss' : 'error';
+        if (stats.helper === 'error') {
+          noteScanError(stats, e);
+          throw e;
+        }
+      }
+      if (!valid()) return;
+    }
+    let media;
+    if (quality !== 'ready' && options.enabled()) {
+      let cards = [], embeds, declared;
+      try {
+        ({ cards = [], embeds, declared } = await linkedMedia(tab, link, options));
+      } catch (error) {
+        stats.disabled = !options.enabled();
+        noteScanError(stats, error);
+        if (job && stats.cancelled) { stopQueue(scan); return; }
+        if (quality !== 'partial') throw error;
+        // Preserve a usable helper result if enrichment failed.
+      }
+      if (!valid()) return;
+      if (quality === 'empty' && !stats.protected && offerPlayers(scan, link, embeds)) {
+        offered = scan.links.filter(l => l.parent === link.url).length;
+        return { players: true };
+      }
+      if (quality === 'empty' || stats.protected || improvesProbe(cards, declared, result)) {
+        for (const m of cards) {
+          // Different links can have identical frame IDs or reuse a file.
+          m.hash = hashString([tab.id, 'linked', url, m.hash].join('|'));
+          m.frame_id = -1;
+          m.scan_link = link.parent || url;
+          tab.media.set(m.hash, m);
+          resolved.push(m);
+          media ||= m;
+        }
+      }
+    }
+    if (!media && (quality === 'ready' || (quality === 'partial' && !stats.protected))) {
+      media = addProbeMedia(tab, url, result, { scanned: true });
+      if (!media.from_link && media.scanned) media.scan_link = link.parent || url;
+      media.dismissed = false;
+      resolved.push(media);
+    }
+    if (!media) {
+      stats.disabled = !options.enabled();
+      if (stats.protected) throw new Error('This player uses protected media.');
+      if (stats.labels.size) throw new Error(qualityHint(stats));
+      throw new Error(options.enabled()
+        ? 'No video source appeared. This player may need a click or playback first.'
+        : 'The helper couldn’t find a video. Enable the muted tab check and try again.');
+    }
+    scan.links = scan.links.filter(l => l !== link);
+    return { media_hash: media.hash };
+  } catch (e) {
+    if (!valid()) return;
+    link.status = 'error';
+    link.error = helperError(e);
+  } finally {
+    if (job && stats.rateLimited) job.rateLimited = true;
+    delete link.progress;
+    if (valid()) {
+      stats.failed ||= stats.helper === 'error';
+      scan.diagnostics = scanReport(stats, resolved, offered);
+      broadcast();
+    }
+  }
+}
+
 // ---- Previews (made locally by the helper with ffmpeg) -----------------------------
 
 const previewQueue = [];
@@ -1016,7 +1567,9 @@ let previewsRunning = 0;
 const previewFailures = new Set();
 
 export function queuePreview(media) {
+  if (media.scanned) return;
   const mode = state.settings.preview_mode;
+  if (media.gif && mode !== 'video') return; // Use the poster of this exact player.
   if (mode === 'none' || media.has_drm || media.type === 'ytdlp' || media.audio_source) return;
   if (state.previews.has(media.hash) || previewFailures.has(media.hash)) return;
   if (native.status === 'missing') return;
@@ -1063,6 +1616,7 @@ async function makePreview(media) {
 export function clearTab(tabId, { keepProbe = false } = {}) {
   const tab = state.tabs.get(tabId);
   if (!tab) return;
+  stopQueue(tab.scan);
   detections.delete(tab);
   clearTimeout(enrichTimers.get(tabId));
   enrichTimers.delete(tabId);
@@ -1078,21 +1632,32 @@ export function clearTab(tabId, { keepProbe = false } = {}) {
   tab.children.clear();
   tab.manifestDirs = [];
   tab.page = null;
+  tab.scan = null;
+  tab.resourcesSince = 0;
   if (!keepProbe) tab.probe = null;
   broadcast();
 }
 
 export function onTabUrlChanged(tabId, url, { spa = false } = {}) {
+  if (isLinkTab(tabId)) return;
   const tab = getTab(tabId);
   const prev = tab.url;
   tab.url = url;
   if (spa) {
     // Single-page navigation: drop site-probe results and media of the old page URL.
-    if (stripHash(prev) !== stripHash(url)) {
+    if (routeKey(prev) !== routeKey(url)) {
+      tab.resourcesSince = Date.now();
       detections.delete(tab);
       clearTimeout(probeTimers.get(tabId));
       probeTimers.delete(tabId);
-      for (const [h, m] of tab.media) if (m.type === 'ytdlp' && !m.from_link) tab.media.delete(h);
+      for (const [h, m] of tab.media) if ((m.scanned || m.type === 'ytdlp') && !m.from_link) tab.media.delete(h);
+      if (tab.scan) {
+        stopQueue(tab.scan);
+        tab.scan = null;
+        tab.page = null;
+        tab.children.clear();
+        tab.manifestDirs = [];
+      }
       tab.probe = null;
       // The playlist stays while the tab plays its videos.
       const key = isPlaylistUrl(url) ? playlistKey(url) : null;

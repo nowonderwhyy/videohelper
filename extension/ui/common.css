@@ -265,7 +265,7 @@ button.link:hover { text-decoration: underline; text-underline-offset: 2px; back
 button.small { min-height: 24px; padding: 0 8px; font-size: var(--text-sm); }
 
 /* ---- Inputs ---- */
-input[type="text"], input[type="number"], input[type="search"], input:not([type]), textarea, select {
+input[type="text"], input[type="password"], input[type="number"], input[type="search"], input:not([type]), textarea, select {
   min-height: var(--control-h);
   padding: 0 8px;
   border: 1px solid var(--control-border);

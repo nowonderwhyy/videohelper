@@ -1,0 +1,49 @@
+# When a player lists qualities without video addresses
+
+A menu showing **480p** and **1080p** could describe two files, two renditions of one stream or settings passed to a site callback. For example, [JW Player’s quality API](https://docs.jwplayer.com/players/reference/getqualitylevels) lists dimensions, bitrate and labels. The [playlist item](https://docs.jwplayer.com/players/reference/playlist-events) can separately supply the actual files. A scan needs evidence connecting a choice to a media source.
+
+Start with **Scan page**. For a player that loads later, use **Deep scan** on the current page or **Check qualities** on a listed link. **Scan all** uses these same link checks in sequence. See [page scan behavior](page-scan.md) for the controls and limits.
+
+## How a scan can find sources without changing quality
+
+The [collector](../extension/bg/sources.js) looks for direct files and manifests associated with a player in the same document. The following examples explain which public data can help. Availability depends on the version, how the site embeds its player and which fields are exposed. The scanner cannot see every player instance or private source list.
+
+| Player or signal | Read-only opportunity | Caveat |
+| --- | --- | --- |
+| Direct files | Pair each URL with its own label. Examples include [Plyr source sizes](https://github.com/sampotts/plyr/blob/master/src/js/html5.js), [DPlayer’s `video.quality`](https://dplayer.diygod.dev/guide#quality-switching), [ArtPlayer’s `quality`](https://artplayer.org/document/en/start/option#quality) and JW Player’s `allSources`. | Preserve signed query strings. Keep different players separate even when their labels match. |
+| Video.js | Check the player’s configured sources and, when available, [VHS’s parsed main playlist](https://github.com/videojs/http-streaming/blob/main/README.md#vhsplaylistsmain). | [Quality levels](https://github.com/videojs/videojs-contrib-quality-levels) may expose only IDs and playback properties. VHS can also synthesize a main playlist for one input. Require a real media address. |
+| Custom elements | [Video.js media components](https://videojs.org/docs/framework/html/guides/media-sources) such as `<hls-video>` and `<dash-video>` can expose a structured `source` property with `src`, `type` and `drm`. [Vidstack’s source list](https://github.com/vidstack/player/blob/main/packages/vidstack/src/core/api/player-state.ts) can include [width and height](https://github.com/vidstack/player/blob/main/packages/vidstack/src/core/api/src-types.ts). | A URL like `/asset?id=42` may need the type from the JavaScript property. Check protection flags before considering the URL. |
+| Adaptive streams | For the engine attached to the same video, look for [hls.js `url`](https://hlsjs.video-dev.org/api-docs/hls.js.hls), [Shaka `getAssetUri()`](https://shaka-project.github.io/shaka-player/docs/api/shaka.Player.html#getAssetUri) or [dash.js `getSource()`](https://cdn.dashjs.org/latest/jsdoc/module-MediaPlayer.html#getSource). | dash.js can return a manifest object. [DASH representation IDs](https://dashif.org/dash.js/pages/usage/abr/manual-quality-selection.html) identify choices within a stream. Keep the master URL when [HLS carries separate audio](https://www.rfc-editor.org/rfc/rfc8216.html#section-4.3.4.2). |
+| Multiple formats | [Bitmovin’s player API](https://cdn.bitmovin.com/player/web/8/docs/interfaces/Core.PlayerAPI.html) can associate a video with a [source configuration](https://cdn.bitmovin.com/player/web/8/docs/interfaces/core_config.sourceconfig.html) containing progressive files, HLS and DASH. | Each format still needs a valid address. Protected sources are ineligible. |
+| Recent requests | [Chrome 148](https://developer.chrome.com/release-notes/148) added [Resource Timing `contentType`](https://www.w3.org/TR/resource-timing/#dom-performanceresourcetiming-contenttype). A positive video type on a video element’s request can help identify an extensionless source without another request. | The field can be empty, and [XML types can collapse to `application/xml`](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceResourceTiming/contentType). Generic XML cannot establish DASH. A video fragment alone cannot establish a complete file. |
+
+In a temporary tab the scanner can also inspect [player responses and settings](../extension/bg/scan-evidence.js), including [literal configuration objects](../extension/bg/inline-player.js). It can recognize a JSON response preceded by the [standard Angular anti-XSSI line](https://github.com/angular/angular/blob/main/packages/common/http/src/xhr.ts). It never evaluates the response as JavaScript.
+
+### Files with no extension or resolution label
+
+[Chromium can defer media loading in a hidden tab](https://github.com/chromium/chromium/blob/main/components/no_state_prefetch/renderer/no_state_prefetch_utils.cc). Even a real file may then have no reported video height. For an eligible same-origin file tied to one player, [the scanner](../extension/bg/video-type.js) first tries [HTTP HEAD](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.2). When the server advertises byte ranges or rejects HEAD as unsupported, a [range request](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Range_requests) can confirm missing information.
+
+The [MP4 reader](../extension/bg/mp4-info.js) accepts a verified prefix of at most 32 KiB. It checks [video sample dimensions](https://github.com/chromium/chromium/blob/main/media/formats/mp4/box_definitions.cc) against the track header and rejects fragments, incomplete metadata, multiple video tracks and [signs of protection](https://www.w3.org/TR/eme-stream-mp4/#detection). A full response to a range request is cancelled without reading the body. The bytes stay in the temporary document. This can identify an existing file's height even when the player never fires its metadata event. It cannot reveal another file that the website has yet to supply.
+
+For a complete MP4 already fetched as a Blob, the scanner can [read a local range](https://developer.mozilla.org/en-US/docs/Web/URI/Reference/Schemes/blob#fetching_with_the_range_header) from the exact object URL attached to the player. This avoids fetching the file a second time. The download still needs the original HTTP address matched to the same document.
+
+## When only the labels remain
+
+**Try quality options** is **off by default**. To try it, enable **Allow a temporary muted tab** and **Try muted playback if needed** in **Scan options**, then turn on **Try quality options**. Retry a single link or use **Deep scan** first. With **Scan all**, the same permission applies to every eligible temporary visit.
+
+1. The [control check](../extension/bg/quality-option.js) runs only in an inactive muted copy. It requires one video in the target document and one recognized quality menu with a current selection and at least two distinct numeric resolutions. Ambiguous controls, protected players and menus containing links or payment prompts are skipped.
+2. The scanner can try up to six resolutions per visit, starting with the highest missing choice. It waits for a response between selections. It skips this step when it already sees a stream playlist or the player is using a blob.
+3. The [source check](../extension/bg/quality-evidence.js) looks for a distinct file on that same player. Some controls fetch one rendition per choice and wait for playback to attach it. In that case, the scanner requires a single new source in the same document's player responses, with its own matching height. An unrelated request or conflicting height cannot establish a match. A timeout or ambiguous change stops further switching. **Scan details** reports attempts and matches.
+
+## Why switching is optional
+
+[Plyr’s setter](https://github.com/sampotts/plyr/blob/master/src/js/plyr.js) can [save the selected quality locally](https://github.com/sampotts/plyr/blob/master/src/js/storage.js) and [delegate changes to a site callback](https://github.com/sampotts/plyr/blob/master/src/js/html5.js). Closing a muted tab does not undo [storage shared across windows](https://html.spec.whatwg.org/multipage/webstorage.html#webstorage). [Vidstack](https://vidstack.io/docs/player/api/video-quality/) can disable automatic selection and replace buffered media when a quality is chosen. Restoring a previous label can run another callback and leave automatic selection disabled.
+
+Trying several choices can use extra bandwidth. The site may remember the last resolution even after the temporary tab closes. Leave the option off if preserving your playback preferences matters. If the site requires a visible tab or an actual click, open the player and choose the resolution yourself.
+
+## Checks with real player libraries
+
+- A local Plyr 3.8.5 player supplied an initial 240p file and six more choices through its quality callback. Reopening the quality panel after a change exposed all seven through 2160p without requesting playback. Downloading 360p and 2160p from the resulting card produced files with those dimensions.
+- A local [Video.js 8.24.2 player](https://github.com/videojs/video.js/blob/v8.24.2/src/js/player.js#L733-L743) with [Silvermine's selector](https://github.com/silvermine/videojs-quality-selector) exposed three signed URLs through the player on its wrapper even when the global registry was unavailable. Checking the original source list mattered because [the current source list can shrink](https://github.com/videojs/video.js/blob/v8.24.2/src/js/player.js#L3607-L3634). In one configuration the selector changed its label while the file stayed the same.
+
+The [local test gallery](../tests/fixtures/README.md) covers individual checks, both ways of starting **Scan all**, and negative cases. Its results describe these controlled players. Coverage on other sites depends on the specific page and browser.

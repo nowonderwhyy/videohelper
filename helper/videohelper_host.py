@@ -18,6 +18,7 @@ import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import hashlib
+import http.client
 import importlib.metadata
 import json
 import logging
@@ -26,6 +27,8 @@ import math
 import os
 import re
 import shutil
+import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -35,7 +38,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-HOST_VERSION = "1.2.0"
+HOST_VERSION = "1.3.0"
 HERE = Path(__file__).resolve().parent
 # The browser channel. main() points sys.stdout elsewhere so that nothing else
 # (for example yt-dlp running inside this process) can write into it.
@@ -1406,6 +1409,18 @@ class YtdlpJob(Job):
     info_json = None  # saved page info to download from (see saved_page_info())
     use_aria2c = False  # set in run(): spec asks for it, aria2c is installed, more than 1 connection
 
+    def __init__(self, spec: dict):
+        super().__init__(spec)
+        self.gif = spec.get("gif") is True
+
+    def expected_exts(self) -> set[str]:
+        return {"gif"} if self.gif else super().expected_exts()
+
+    def _cleanup_partial(self):
+        # GIF jobs stage both files privately. A same-named file in Downloads belongs to someone else.
+        if not self.gif:
+            super()._cleanup_partial()
+
     def connections(self) -> int:
         """Connections per file (aria2c) / pieces at once (HLS/DASH), from the extension's setting."""
         s = self.spec
@@ -1416,6 +1431,46 @@ class YtdlpJob(Job):
 
     MEDIA_EXTS = {"mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "ts", "3gp", "ogv", "wmv", "mpg", "mpeg",
                   "mp3", "m4a", "aac", "opus", "ogg", "oga", "wav", "flac", "weba", "mka"}
+
+    def _make_gif(self, source: Path) -> str:
+        """X serves GIFs as silent MP4s. Build one palette for the whole animation in a separate
+        pass so ffmpeg doesn't need to buffer every decoded frame in memory."""
+        # Keep the final rename on one volume, even for removable and network drives.
+        staging = self.datadir if self.datadir.stat().st_dev == self.out_dir.stat().st_dev else self.out_dir
+        with tempfile.TemporaryDirectory(dir=staging, prefix=".vh_gif_") as tmp:
+            palette = Path(tmp) / "palette.png"
+            gif = Path(tmp) / "loop.gif"
+            passes = [
+                ["-vf", "palettegen", "-frames:v", "1", str(palette)],
+                ["-i", str(palette), "-lavfi", "paletteuse=diff_mode=rectangle", "-an", "-loop", "0", str(gif)],
+            ]
+            for i, options in enumerate(passes):
+                self.progress("processing", percent=i * 50, force=True, postprocessor="GIF")
+                self.proc = proc = spawn([FFMPEG, "-nostdin", "-v", "error", "-n", "-xerror",
+                                          "-protocol_whitelist", "file", "-i", str(source), *options])
+                try:
+                    if self.cancelled.is_set() or self.paused.is_set():
+                        kill_tree(proc)
+                    _, err = proc.communicate()
+                finally:
+                    forget(proc)
+                if self.cancelled.is_set():
+                    return "cancelled"
+                if self.paused.is_set():
+                    return "paused"
+                if proc.returncode:
+                    self.stderr_tail.extend(err.splitlines()[-20:])
+                    raise RuntimeError("GIF conversion failed. " + last_error_line(err))
+            if not gif.is_file() or not gif.stat().st_size:
+                raise RuntimeError("ffmpeg produced an empty GIF.")
+            target = unique_path(self.out_dir / f"{self.stem}.gif")
+            # Never replace another file, even if it appeared after unique_path().
+            if IS_WINDOWS:
+                gif.rename(target)
+            else:
+                os.link(gif, target)
+            super()._finish(target)
+            return "finished"
 
     def _finish(self, path: Path):
         # Links like video.php?id=1 give the file a script extension (allowed via --compat-options
@@ -1473,7 +1528,7 @@ class YtdlpJob(Job):
             args += ["--download-sections", f"*{_secs(start)}-{_secs(end)}", "--downloader-args", "ffmpeg:-stats"]
             if precise:
                 args += ["--force-keyframes-at-cuts"]  # re-encodes: exact cuts, but slower
-        if s.get("embed_metadata"):
+        if s.get("embed_metadata") and not self.gif:
             # Title, artist, date, description and chapters, but not the web address (yt-dlp would
             # add it as a comment). A part gets no chapters: their times would be off. Neither does
             # M4A audio: with chapters, yt-dlp can't add the cover art there (without extra packages).
@@ -1563,7 +1618,7 @@ class YtdlpJob(Job):
             args += ["-x", "--audio-format", audio_format]
             if audio_format == "mp3":
                 args += ["--audio-quality", "2"]
-        else:
+        elif not self.gif:
             if container == "mkv":
                 args += ["--merge-output-format", "mkv", "--remux-video", "mkv"]
             else:
@@ -1595,7 +1650,8 @@ class YtdlpJob(Job):
         # -P is ignored when -o is absolute, so keep -o relative. Intermediate files
         # (fragments, .part, unmerged formats) live in the per-job temp dir.
         out_tmpl = self.stem.replace("%", "%%") + ".%(ext)s"
-        args += ["-P", f"home:{self.out_dir}", "-P", f"temp:{self.datadir or self.workdir}", "-o", out_tmpl]
+        temp = self.datadir or self.workdir
+        args += ["-P", f"home:{temp if self.gif else self.out_dir}", "-P", f"temp:{temp}", "-o", out_tmpl]
         if self.info_json:
             args += ["--load-info-json", str(self.info_json)]  # skip analysing the page again
         else:
@@ -1618,6 +1674,8 @@ class YtdlpJob(Job):
         s = self.spec
         if not s.get("url"):
             raise ValueError("No URL given")
+        if self.gif and not FFMPEG:
+            raise RuntimeError("Saving GIFs requires ffmpeg. Re-run the helper installer.")
         self._prepare_output()
         attempts = cookie_attempts(s.get("url"), bool(s.get("cookies") or s.get("cookie_header")))
         self.use_cookies = attempts[0]
@@ -1877,6 +1935,14 @@ class YtdlpJob(Job):
                                    for ln in self.stderr_tail):
             self._reset_failed_stream_writes()
             self.stderr_tail.append("ERROR: A segment could not be saved. Retry to download the incomplete stream again.")
+        if self.gif:
+            if self.paused.is_set():
+                return "paused"
+            if proc.returncode:
+                return "failed"
+            if not final_path or not Path(final_path).is_file() or Path(final_path).parent != self.datadir:
+                raise RuntimeError("The source video for the GIF was not found in the job folder.")
+            return self._make_gif(Path(final_path))
         # Paused just as it finished: the file is already in place.
         if (proc.returncode == 0 or self.paused.is_set()) and final_path and Path(final_path).exists():
             if Path(final_path).name in self.before:
@@ -2242,6 +2308,7 @@ def cmd_hello(_):
     ytv, ffv = tool_versions()
     return {
         "host_version": HOST_VERSION,
+        "gif": True,
         "python": sys.version.split()[0],
         "python_path": PYTHON,
         "ytdlp_version": ytv,
@@ -2306,6 +2373,17 @@ def cmd_probe(msg):
     return summarize_info(info)
 
 
+def _x_gif_url(info: dict) -> str | None:
+    formats = info.get("formats") or []
+    protected = {f.get("url") for f in formats if f.get("has_drm")}
+    for item in [info, *formats]:
+        url = item.get("url")
+        if url and url not in protected and re.fullmatch(
+                r"https://video\.twimg\.com/tweet_video/[A-Za-z0-9_-]{1,128}\.mp4(?:\?[^#\s]*)?", url):
+            return url
+    return None
+
+
 def summarize_info(info: dict) -> dict:
     if info.get("_type") == "playlist" and info.get("entries"):
         first = next((e for e in info["entries"] if e), None)
@@ -2342,6 +2420,7 @@ def summarize_info(info: dict) -> dict:
                         "format_note": info.get("format_note"), "dynamic_range": info.get("dynamic_range"),
                         "has_drm": bool(info.get("has_drm"))})
     subs = sorted(k for k in (info.get("subtitles") or {}).keys() if k not in ("live_chat", "rechat"))
+    has_drm = bool(info.get("has_drm")) or (bool(formats) and all(f["has_drm"] for f in formats))
     return {
         "title": info.get("title") or info.get("fulltitle"),
         "thumbnail": info.get("thumbnail"),
@@ -2350,7 +2429,8 @@ def summarize_info(info: dict) -> dict:
         "extractor": info.get("extractor_key") or info.get("extractor"),
         "webpage_url": info.get("webpage_url"),
         "uploader": info.get("uploader") or info.get("channel"),
-        "has_drm": bool(info.get("has_drm")) or (bool(formats) and all(f["has_drm"] for f in formats)),
+        "has_drm": has_drm,
+        "gif_url": None if has_drm else _x_gif_url(info),
         "formats": formats,
         "subtitles": subs,
         "automatic_captions": bool(info.get("automatic_captions")),
@@ -2511,6 +2591,8 @@ def cmd_download(msg):
     job_spec = msg.get("job") if isinstance(msg.get("job"), dict) else msg
     job_spec = {k: v for k, v in job_spec.items() if k not in ("id", "cmd")}
     kind = job_spec.get("kind") or "ytdlp"
+    if job_spec.get("gif") is True and (kind != "ytdlp" or job_spec.get("audio_only")):
+        raise ValueError("GIFs require a video download.")
     job_cls = LiveJob if kind == "live" else YtdlpJob
     job = job_cls(job_spec)
     if isinstance(job, YtdlpJob):
@@ -2611,6 +2693,93 @@ def cmd_delete_file(msg):
 
 def cmd_files_exist(msg):
     return {p: bool(p) and os.path.exists(p) for p in (msg.get("paths") or [])}
+
+
+def _post_discord_gif(target, source, size):
+    """Stream only the attachment. A random boundary keeps binary data separate from form fields."""
+    boundary = os.urandom(24).hex()
+    start = (f'--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; '
+             'filename="animation.gif"\r\nContent-Type: image/gif\r\n\r\n').encode("ascii")
+    end = f"\r\n--{boundary}--\r\n".encode("ascii")
+
+    def body():
+        yield start
+        remaining = size
+        while remaining:
+            chunk = source.read(min(remaining, 64 * 1024))
+            if not chunk:  # truncated while uploading
+                raise OSError
+            yield chunk
+            remaining -= len(chunk)
+        yield end
+
+    headers = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Content-Length": str(len(start) + size + len(end)),
+        "User-Agent": f"DiscordBot (chrome-extension://hnejadaodcnkahenemklkdhhimpaeing/, {HOST_VERSION})",
+    }
+    # One TLS request to a fixed host. Never follow a redirect or retry a possibly successful POST.
+    with contextlib.closing(http.client.HTTPSConnection("discord.com", timeout=60)) as conn:
+        # A server can reply with 413 and stop reading before the last chunk is written.
+        with contextlib.suppress(BrokenPipeError):
+            conn.request("POST", target, body=body(), headers=headers)
+        with conn.getresponse() as response:
+            try:
+                data = json.loads(response.read(64 * 1024))
+            except ValueError:
+                data = {}
+            return response.status, data if isinstance(data, dict) else {}
+
+
+def cmd_discord_upload(msg):
+    url = msg.get("webhook_url")
+    match = isinstance(url, str) and re.fullmatch(
+        r"https://discord\.com(/api/webhooks/[0-9]+/[A-Za-z0-9_-]+(?:\?thread_id=[0-9]+)?)", url)
+    if not match:
+        raise ValueError("Check the Discord webhook URL in Settings.")
+    target = match[1] + ("&wait=true" if "?" in match[1] else "?wait=true")
+
+    # The command dispatcher logs exceptions. File errors can contain paths and HTTP exceptions
+    # can contain the secret request target, so only fixed messages may leave this command.
+    failure = "The saved GIF is missing or unreadable. Choose a local GIF file."
+    unconfirmed = "Discord didn't confirm the upload. Check the channel before sending again."
+    try:
+        path = Path(msg.get("path"))
+        if not path.is_absolute() or path.suffix.lower() != ".gif" or path.anchor.startswith(("\\\\", "//")):
+            raise ValueError
+        if IS_WINDOWS:
+            if ":" in str(path)[2:] or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) not in (2, 3, 5, 6):
+                raise ValueError  # alternate data stream or non-local drive
+            if path.resolve(strict=True).anchor.startswith("\\\\"):
+                raise ValueError  # a local folder link resolves to a network share
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError
+        with path.open("rb") as source:
+            info = os.fstat(source.fileno())
+            if not os.path.samestat(before, info) or source.read(6) not in (b"GIF87a", b"GIF89a"):
+                raise ValueError
+            source.seek(0)
+            failure = unconfirmed
+            status, data = _post_discord_gif(target, source, info.st_size)
+    except (TimeoutError, socket.timeout):
+        raise RuntimeError("Discord upload timed out. Check the channel before sending again.") from None
+    except Exception:
+        raise RuntimeError(failure) from None
+
+    if status == 200 and re.fullmatch(r"[0-9]+", str(data.get("id", ""))):
+        return {"sent": True}
+    if status == 413 or data.get("code") in (40005, "40005"):
+        raise RuntimeError("This GIF exceeds Discord's upload size limit for the channel.")
+    if status in (401, 403, 404):
+        raise RuntimeError("Discord rejected the webhook. Check its URL, permissions and target thread.")
+    if status == 429:
+        raise RuntimeError("Discord is limiting uploads. Wait a moment before trying again.")
+    if 300 <= status < 400:
+        raise RuntimeError("Discord redirected the request. Check the webhook URL in Settings.")
+    if status == 400:
+        raise RuntimeError("Discord rejected this upload. Check the webhook and target thread.")
+    raise RuntimeError(unconfirmed)
 
 
 DIALOG_SCRIPT = r"""
@@ -2933,6 +3102,7 @@ COMMANDS = {
     "reveal": cmd_reveal,
     "delete_file": cmd_delete_file,
     "files_exist": cmd_files_exist,
+    "discord_upload": cmd_discord_upload,
     "choose_folder": cmd_choose_folder,
     "choose_save_path": cmd_choose_save_path,
     "preview": cmd_preview,

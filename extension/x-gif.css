@@ -1,0 +1,54 @@
+[data-testid="videoComponent"] > .videohelper-gif-actions {
+  position: absolute;
+  z-index: 3;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.videohelper-gif-actions > button:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border: 1px solid #ffffff45;
+  border-radius: 999px;
+  background: #101820db;
+  color: white;
+  font: 600 13px/16px system-ui, sans-serif;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.videohelper-gif-actions > button[hidden] { display: none; }
+.videohelper-gif-actions > button.videohelper-discord { background: #494ec9; }
+
+button.videohelper-save-gif::before {
+  content: '';
+  width: 13px;
+  height: 13px;
+  background: currentColor;
+  clip-path: polygon(43% 0, 57% 0, 57% 69%, 85% 41%, 95% 51%, 50% 96%, 5% 51%, 15% 41%, 43% 69%);
+}
+
+@media (hover: hover) {
+  [data-testid="videoComponent"]:not(:hover) > .videohelper-gif-actions:not(:focus-within):not(:has(:disabled)) {
+    opacity: 0;
+  }
+  [data-testid="videoComponent"]:not(:hover) > .videohelper-gif-actions:not(:focus-within),
+  [data-testid="videoComponent"]:not(:hover) > .videohelper-gif-actions:not(:focus-within) > button {
+    pointer-events: none;
+  }
+}
+
+.videohelper-gif-actions > button:is(:hover, :focus-visible):enabled {
+  background: #0369a1;
+  outline: 2px solid white;
+  outline-offset: 1px;
+}
+
+.videohelper-gif-actions > button:disabled {
+  cursor: default;
+}

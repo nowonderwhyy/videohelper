@@ -1,7 +1,7 @@
 // VideoHelper panel (popup and sidebar share this script).
 import { ICONS } from './icons.js';
 import { applyAppearance, setSettings, VERSION, DEFAULT_SETTINGS } from '../lib/settings.js';
-import { formatBytes, formatSpeed, formatBitrate, formatDuration, formatEta, hostnameOf, baseDomain, faviconUrl, qualityClass, parseTime, mediaUrl, canFindQualities, outputExtension } from '../lib/util.js';
+import { formatBytes, formatSpeed, formatBitrate, formatDuration, formatEta, hostnameOf, baseDomain, faviconUrl, qualityClass, parseTime, mediaUrl, canFindQualities, isRestrictedUrl, outputExtension, defaultMediaAction } from '../lib/util.js';
 import { codecName } from '../bg/manifests.js';
 
 const DOCK = document.documentElement.getAttribute('dockmode') || 'popup';
@@ -128,14 +128,14 @@ function onMessage(msg) {
 
 const ACTION_UI = {
   download: { icon: 'download', label: 'Download' },
+  download_gif: { icon: 'download', label: 'Save GIF' },
   download_as: { icon: 'download_as', label: 'Download As…' },
   download_audio: { icon: 'audio', label: 'Audio' },
   copy: { icon: 'copy', label: 'Copy URL' },
 };
 
 function actionFor(m) {
-  const host = baseDomain(hostnameOf(m.page_url));
-  return settings.default_action_per_hostname?.[host] || settings.default_action || 'download';
+  return defaultMediaAction(m, settings);
 }
 
 async function copyText(text) {
@@ -157,12 +157,25 @@ function selectedVariant(m) {
   return { variant, variant_url: m.type === 'http' ? m.variants[variant]?.url : undefined };
 }
 
+function discordResult(status) {
+  const labels = {
+    sent: 'Sent to Discord', sending: 'Already sending to Discord…',
+    upload_failed: 'GIF saved locally. Check the Discord error in VideoHelper.',
+    paused: 'Paused. Send from Complete after resuming.',
+    interrupted: 'Interrupted. Send from Complete after resuming.',
+    cancelled: 'Cancelled', failed: 'Couldn’t save the GIF',
+  };
+  if (labels[status]) toast(labels[status]);
+}
+
 async function doAction(m, action, filename, button) {
   if (action === 'copy') return copyText(mediaUrl(m));
+  if (action === 'save_and_send' && !confirm('Save this GIF and send it to your configured Discord channel?')) return;
   if (button) button.disabled = true; // no second job from a double click
   if (action === 'download_as') toast('Choose where to save the file…');
   try {
     const res = await call('action', { media_hash: m.hash, action, ...selectedVariant(m), filename });
+    if (action === 'save_and_send') discordResult(res);
     if (res?.duplicate) toast('Already downloading');
   } catch (e) {
     toast(e.message);
@@ -198,10 +211,11 @@ function buildMain() {
     h('button', { id: 'rm_notifications_all', class: 'ghost small', onclick: () => send('dismiss_all_notifications') }, 'Dismiss all'));
   R.notifications = h('vbox', { id: 'notifications' });
   R.media = h('vbox', { id: 'media' });
-  R.loadingText = h('p', {}, 'Waiting for media…');
+  R.loadingText = h('p', {});
   R.loadingSub = h('p', { class: 'sub' });
-  R.probeRetry = h('button', { hidden: true, onclick: () => send('scan_page') }, icon('retry'), h('span', {}, 'Try again'));
-  R.loading = h('vbox', { id: 'loading', xalign: 'center' }, h('img', { src: '../icons/logo-128.png', alt: '' }), R.loadingText, R.loadingSub, R.probeRetry);
+  R.probeRetry = h('button', { hidden: true, onclick: () => send('scan_page') }, icon('retry'), h('span', {}, 'Retry yt-dlp'));
+  R.emptyActions = h('hbox', { pack: 'center', wrap: true }, R.probeRetry);
+  R.loading = h('vbox', { id: 'loading', xalign: 'center' }, h('img', { src: '../icons/logo-128.png', alt: '' }), R.loadingText, R.loadingSub, R.emptyActions);
   // Shown under the list when yt-dlp is still analysing a page that already has media listed.
   R.probingSpin = h('span', { class: 'spinner' });
   R.probingText = h('span', {}, 'Analysing page with yt-dlp…');
@@ -213,8 +227,31 @@ function buildMain() {
   R.batchText = h('span', {});
   R.batchBtn = h('button', { class: 'primary', hidden: true, onclick: downloadPicked }, icon('download'), R.batchText);
   R.linkBtn = h('button', { class: 'link-open tip-left', tooltip: 'Download a video or a playlist from its link', 'aria-expanded': 'false', onclick: () => (linkOpen ? closeLink() : openLink()) }, icon('link'), h('span', {}, 'Paste a link'));
-  R.qualities = h('button', { class: 'link-open find-qualities', 'aria-label': 'Find qualities', tooltip: 'Check the player, then scan the page with yt-dlp if needed', onclick: findQualities }, icon('scan'), h('span', {}, 'Find qualities'));
-  R.listTools = h('hbox', { id: 'list_tools', hidden: true }, R.pickAllBox, R.batchBtn, R.qualities, h('spacer', { flex: '1' }), R.linkBtn);
+  R.scanLabel = h('span', {}, 'Scan page');
+  R.scanBtn = h('button', { class: 'link-open scan-page', tooltip: 'Find videos and available qualities without starting playback', onclick: () => discover() }, icon('scan'), R.scanLabel);
+  R.qualities = h('button', { class: 'link-open find-qualities', 'aria-label': 'Find qualities', tooltip: 'Check the player, then scan the page with yt-dlp if needed', onclick: findQualities }, icon('sliders'), h('span', {}, 'Find qualities'));
+  R.listTools = h('hbox', { id: 'list_tools', hidden: true }, R.pickAllBox, R.batchBtn, R.scanBtn, R.qualities, R.linkBtn);
+  R.scanStatus = h('p', { id: 'scan_status', role: 'status' });
+  R.scanTools = buildScanTools();
+  R.scanSummary = h('span', { class: 'link-count' });
+  R.scanRows = h('div', { class: 'rows' });
+  R.scanAll = h('button', {
+    id: 'scan_all', class: 'small primary', 'aria-describedby': 'scan_all_note scan_note',
+    onclick: () => discover('discover_all'),
+  }, icon('scan'), 'Scan all');
+  R.scanLinks = h('details', { id: 'scan_links' },
+    h('summary', {}, R.scanSummary,
+      h('span', { id: 'scan_all_note' }, 'Scan all checks only the listed links, one at a time, using your scan options. Nothing downloads.')),
+    R.scanRows,
+  );
+  // Keep the button outside the disclosure so it works without opening the list.
+  R.scanCard = h('div', { id: 'scan_card', class: 'card roundedbox', hidden: true }, R.scanAll, R.scanLinks);
+  R.scanBatchText = h('p', { role: 'status' });
+  R.scanProgress = h('progress', { 'aria-label': 'Links checked' });
+  R.stopScan = h('button', { class: 'danger tip-up-left', tooltip: 'Stop scanning links', onclick: stopScanAll }, icon('stop'), 'Stop');
+  R.scanBatch = h('hbox', { id: 'scan_batch', xalign: 'center', hidden: true },
+    h('vbox', { flex: '1' }, R.scanBatchText, R.scanProgress), R.stopScan,
+  );
   R.linkInput = h('input', { type: 'text', inputmode: 'url', placeholder: 'Paste a video or playlist link', 'aria-label': 'Video or playlist link', spellcheck: 'false', autocomplete: 'off' });
   R.linkAdd = h('button', { type: 'submit', class: 'primary' }, 'Add');
   R.linkSpin = h('span', { class: 'spinner' });
@@ -254,10 +291,10 @@ function buildMain() {
       h('spacer', { flex: '1' }),
       h('button', { class: 'icon', 'aria-label': 'Close', onclick: () => { showNomedia = false; render(); } }, icon('close')),
     ),
-    h('p', { class: 'desc' }, 'Start the video and skip any ads. If you see only low resolutions, try Find qualities above. Some sites reveal a new link only when you switch quality in the player.'),
-    h('hbox', { pack: 'end', wrap: true },
-      h('button', { tooltip: 'Reload the page without cache', class: 'tip-up', onclick: () => send('force_reload') }, 'Force detection'),
-      h('button', { class: 'primary tip-up-left', tooltip: 'Ask the local helper (yt-dlp) to find videos on this page', onclick: () => { send('scan_page'); showNomedia = false; render(); } }, icon('scan'), h('span', {}, 'Scan page with yt-dlp')),
+    R.nomediaDesc = h('p', { class: 'desc' }),
+    R.nomediaActions = h('hbox', { pack: 'end', wrap: true },
+      R.forceReload = h('button', { tooltip: 'Reload the page without cache', class: 'tip-up', onclick: () => send('force_reload') }, 'Force detection'),
+      R.helperScan = h('button', { class: 'primary tip-up-left', tooltip: 'Ask the local helper (yt-dlp) to find videos on this page', onclick: () => { send('scan_page'); showNomedia = false; render(); } }, icon('scan'), h('span', {}, 'Scan page with yt-dlp')),
     ),
   );
   R.downloadedContainer = h('vbox', { id: 'downloaded_container', class: 'roundedbox' });
@@ -272,7 +309,7 @@ function buildMain() {
     ),
     R.downloadedContainer,
   );
-  R.boxMain = h('vbox', { id: 'box_main' }, R.tos, R.helperBanner, R.rmAllBox, R.notifications, R.listTools, R.linkForm, R.media, R.probing, R.loading, h('spacer', { flex: '1' }), R.nomedia, R.downloaded);
+  R.boxMain = h('vbox', { id: 'box_main' }, R.tos, R.helperBanner, R.rmAllBox, R.notifications, R.listTools, R.linkForm, R.scanStatus, R.scanTools, R.scanCard, R.media, R.probing, R.loading, h('spacer', { flex: '1' }), R.nomedia, R.downloaded);
 
   R.helperDot = h('span', { class: 'helper-dot' });
   R.btnHistory = h('button', { tooltip: 'Show download history', class: 'tip-up-left', onclick: () => openPage('ui/history.html') }, icon('history'));
@@ -292,7 +329,7 @@ function buildMain() {
     R.btnPopup,
     R.btnSidebar,
   );
-  R.viewMain = h('vbox', { id: 'view_main' }, R.boxMain, R.toolbar);
+  R.viewMain = h('vbox', { id: 'view_main' }, R.boxMain, R.scanBatch, R.toolbar);
   document.body.append(R.viewMain);
   show(R.btnPopup, DOCK === 'sidebar');
   show(R.btnSidebar, DOCK === 'popup');
@@ -300,16 +337,250 @@ function buildMain() {
 
 let showNomedia = false;
 
+// Deep scan, Scan all and individual links share the same options.
+function buildScanTools() {
+  R.deepLabel = h('span', {}, 'Deep scan');
+  R.deepScan = h('button', { class: 'small deep-scan', 'aria-describedby': 'scan_note', onclick: () => discover('deep_scan') }, icon('globe'), R.deepLabel);
+  R.linkBrowser = h('input', { type: 'checkbox', onchange: () => saveScanChoice('browser_link_scan', R.linkBrowser.checked) });
+  R.activePlayer = h('input', { type: 'checkbox', onchange: () => saveScanChoice('active_player_scan', R.activePlayer.checked) });
+  R.tryQualities = h('input', {
+    type: 'checkbox', 'aria-describedby': 'quality_scan_note',
+    onchange: () => saveScanChoice('quality_option_scan', R.tryQualities.checked),
+  });
+  R.scanNote = h('p', { id: 'scan_note' });
+  R.scanOptions = h('vbox', { id: 'scan_options', class: 'roundedbox', hidden: true },
+    h('label', {}, R.linkBrowser, 'Allow a temporary muted tab'),
+    h('label', {}, R.activePlayer, 'Try muted playback if needed'),
+    h('label', {}, R.tryQualities, 'Try quality options'),
+    h('p', { id: 'quality_scan_note' }, 'Some players only load a file after you select a resolution. Trying several can use more data. The site may remember the last selection even in a temporary tab.'),
+    h('p', {}, 'Deep scan opens a copy of this page. Scan page never starts playback or changes quality.'),
+  );
+  R.scanReport = h('pre', { tabindex: '0' });
+  R.scanDetails = h('vbox', { id: 'scan_details', class: 'roundedbox', hidden: true },
+    R.scanReport,
+    h('button', { class: 'small', onclick: () => copyText(R.scanReport.textContent) }, icon('copy'), 'Copy details'),
+  );
+  const toggle = (panel, label) => h('button', {
+    class: 'small link', 'aria-controls': panel.id, 'aria-expanded': 'false',
+    onclick: () => showScanPanel(panel.hidden ? panel : null),
+  }, label, icon('chevron'));
+  R.optionsBtn = toggle(R.scanOptions, 'Scan options');
+  R.detailsBtn = toggle(R.scanDetails, 'Scan details');
+  return h('vbox', { id: 'scan_tools', hidden: true },
+    h('hbox', { class: 'scan-controls', xalign: 'center', wrap: true }, R.deepScan, R.optionsBtn, R.detailsBtn),
+    R.scanNote, R.scanOptions, R.scanDetails,
+  );
+}
+
+function showScanPanel(panel) {
+  for (const [section, button] of [[R.scanOptions, R.optionsBtn], [R.scanDetails, R.detailsBtn]]) {
+    show(section, section === panel);
+    button.setAttribute('aria-expanded', String(section === panel));
+  }
+}
+
+// Apply changes before the worker echoes the preferences. Serialize the writes
+// because setSettings reads and replaces the complete settings object.
+let scanChoices = null;
+let scanWrite = Promise.resolve();
+function saveScanChoice(key, value) {
+  const choice = scanChoices = { patch: { ...scanChoices?.patch, [key]: value } };
+  render();
+  scanWrite = scanWrite.then(() => setSettings(choice.patch)).then(() => {
+    choice.saved = true;
+  }).catch(() => {
+    if (choice === scanChoices) toast('Couldn’t save scan options. Some checks may be unavailable.');
+  });
+}
+
+function renderScanTools(scan, busy, deep) {
+  if (scanChoices?.saved && Object.entries(scanChoices.patch).every(([key, value]) => settings[key] === value)) scanChoices = null;
+  const browser = scanChoices?.patch.browser_link_scan ?? (settings.browser_link_scan !== false);
+  R.linkBrowser.checked = browser;
+  R.linkBrowser.disabled = busy;
+  R.activePlayer.checked = browser && (scanChoices?.patch.active_player_scan ?? (settings.active_player_scan !== false));
+  R.activePlayer.disabled = busy || !browser;
+  R.tryQualities.checked = R.activePlayer.checked && (scanChoices?.patch.quality_option_scan ?? (settings.quality_option_scan === true));
+  R.tryQualities.disabled = busy || !R.activePlayer.checked;
+  R.deepScan.disabled = busy || !browser;
+  R.deepLabel.textContent = deep ? 'Scanning…' : 'Deep scan';
+  const action = R.tryQualities.checked ? 'play video and switch resolutions' : R.activePlayer.checked ? 'play video' : 'load pages';
+  R.scanNote.textContent = browser
+    ? `Deep scan and link checks may ${action} in a temporary muted tab. Visits can use data, appear in history and count as views.`
+    : 'Enable temporary tabs in Scan options to use Deep scan.';
+
+  // Only display and copy the local diagnostic summary supplied for this scan.
+  const report = scan?.diagnostics;
+  const text = report ? [report.summary, ...report.lines].join('\n') : '';
+  if (R.scanReport.textContent !== text) R.scanReport.textContent = text;
+  show(R.detailsBtn, !!text);
+  if (!text && !R.scanDetails.hidden) showScanPanel(null);
+}
+
+// Disable immediately while the background sends the first update. A reopened
+// panel gets the full scan and any pending link checks from the tab itself.
+let discoveryRequest = null;
+let stopRequest = null;
+let qualityRequest = null;
+function onCurrentPage(request) {
+  return !!request && request.id === S.tab.id && request.page === S.tab.url && tabId === S.tab.id;
+}
+
+async function discover(command = 'discover_page', url) {
+  if (tabId !== S.tab.id || onCurrentPage(discoveryRequest)) return;
+  const request = discoveryRequest = { id: S.tab.id, page: S.tab.url, command, url };
+  const options = { browser: R.linkBrowser.checked, active: R.activePlayer.checked, qualities: R.tryQualities.checked };
+  render();
+  try {
+    if (command !== 'discover_page') {
+      // The worker verifies both saved and requested options before changing quality.
+      await scanWrite;
+      if (!onCurrentPage(request) || discoveryRequest !== request) return;
+    }
+    request.sent = true;
+    const result = command === 'discover_page' ? await call('discover_page')
+      : await call(command, url ? { url, ...options } : options);
+    if (!onCurrentPage(request)) return;
+    if (command === 'discover_all' && !result?.started) toast('Couldn’t start checking links. Try scanning the page again.');
+    if (result?.players) toast('Embedded player found. Choose Check player to continue.');
+    if (result?.media_hash) {
+      R.scanLinks.open = false;
+      revealKey = `media_${result.media_hash}`;
+    }
+  } catch (e) {
+    if (onCurrentPage(request)) toast(e.message);
+  } finally {
+    if (request === discoveryRequest) discoveryRequest = null;
+    render();
+  }
+}
+
+async function stopScanAll() {
+  if (tabId !== S.tab.id || onCurrentPage(stopRequest)) return;
+  if (onCurrentPage(discoveryRequest) && discoveryRequest.command === 'discover_all' && !discoveryRequest.sent) {
+    discoveryRequest = null; // Cancel a start still waiting for a preference write.
+    render();
+    return;
+  }
+  const request = stopRequest = { id: S.tab.id, page: S.tab.url };
+  render();
+  try {
+    await call('stop_discover_all');
+  } catch (e) {
+    if (onCurrentPage(request)) toast(e.message);
+  } finally {
+    if (request === stopRequest) stopRequest = null;
+    render();
+  }
+}
+
+// A single link can produce several videos or a choice of embedded players.
+// Report the outcome per link, independently of the number of download cards.
+function scanBatchResult(batch) {
+  const { status, completed, total, resolved, failed, offered } = batch;
+  const reason = status === 'limited' ? 'Site rate limit (429). Stopped' : status === 'interrupted' ? 'Interrupted' : 'Stopped';
+  const result = status === 'done' ? `Checked ${plural(completed, 'link')}` : `${reason} after ${completed} of ${plural(total, 'link')}`;
+  const parts = [result, `${resolved} resolved`];
+  if (failed) parts.push(`${failed} failed`);
+  if (offered) parts.push(`${plural(offered, 'link')} with players to check separately`);
+  return parts.join(' · ');
+}
+
+function renderScanBatch(batch, total) {
+  const stopping = batch?.status === 'stopping' || onCurrentPage(stopRequest);
+  const completed = batch?.completed || 0;
+  const progress = stopping ? 'Stopping…' : `Checking ${Math.min(total, completed + 1)} of ${total}`;
+  const text = `${progress} · ${plural(batch?.resolved || 0, 'link')} resolved`;
+  if (R.scanBatchText.textContent !== text) R.scanBatchText.textContent = text;
+  R.scanProgress.max = total;
+  R.scanProgress.value = completed;
+  R.stopScan.disabled = stopping;
+}
+
+function createScanLink() {
+  const row = h('hbox', { class: 'scan-link', xalign: 'center' });
+  row._name = h('span', { class: 'name', dir: 'auto' });
+  row._host = h('span', { class: 'host' });
+  row._error = h('span', { class: 'error', role: 'status' });
+  row._check = h('button', { class: 'small', onclick: () => discover('discover_link', row.dataset.key) });
+  row.append(h('vbox', { flex: '1' }, row._name, row._host, row._error), row._check);
+  return row;
+}
+
+function renderDiscovery(links, nothing, selecting, restricted) {
+  const scan = restricted ? null : S.tab.scan;
+  const pending = onCurrentPage(discoveryRequest) ? discoveryRequest : null;
+  const scanning = scan?.status === 'running' || pending?.command === 'discover_page' || pending?.command === 'deep_scan';
+  const deep = scanning && (pending ? pending.command === 'deep_scan' : scan?.deep);
+  const batch = scan?.batch;
+  const runningBatch = batch?.status === 'running' || batch?.status === 'stopping';
+  const scanningAll = runningBatch || pending?.command === 'discover_all';
+  const runningLink = links.find(link => link.status === 'running');
+  const checking = pending?.url || runningLink?.url;
+  const busy = !!(scanning || checking || scanningAll) || onCurrentPage(qualityRequest);
+  const probing = S.tab.probe?.status === 'running';
+
+  // Give the empty panel one clear action. Once results arrive, keep that
+  // same button above the list for rescanning after more videos load.
+  const container = nothing ? R.emptyActions : R.listTools;
+  if (R.scanBtn.parentNode !== container) container.insertBefore(R.scanBtn, nothing ? R.probeRetry : R.qualities);
+  show(R.scanBtn, !restricted && !selecting);
+  R.scanBtn.classList.toggle('primary', nothing);
+  R.scanBtn.disabled = busy;
+  R.scanLabel.textContent = scanning && !deep ? 'Scanning…' : 'Scan page';
+  R.qualities.disabled = busy || probing;
+  R.forceReload.disabled = busy;
+  R.helperScan.disabled = restricted || busy || probing || S.helper?.status === 'missing';
+  R.probeRetry.disabled = R.probingRetry.disabled = busy;
+
+  let message = scan?.message || '';
+  if (checking) message = runningLink?.progress || (scanningAll ? 'Checking video links…' : 'Checking the selected link…');
+  else if (scanning && scan?.status !== 'running') message = deep ? 'Opening a temporary muted tab…' : 'Checking the page for videos…';
+  else if (batch && !scanningAll) message = [message, scanBatchResult(batch)].filter(Boolean).join('\n');
+  if (R.scanStatus.textContent !== message) R.scanStatus.textContent = message;
+  R.scanStatus.classList.toggle('error', !scanning && scan?.status === 'error');
+  if (nothing && R.scanStatus.parentNode !== R.loading) R.loading.insertBefore(R.scanStatus, R.emptyActions);
+  if (!nothing && R.scanStatus.parentNode !== R.boxMain) R.boxMain.insertBefore(R.scanStatus, R.scanCard);
+  if (nothing && R.scanTools.parentNode !== R.loading) R.loading.append(R.scanTools);
+  if (!nothing && R.scanTools.parentNode !== R.boxMain) R.boxMain.insertBefore(R.scanTools, R.scanCard);
+  show(R.scanTools, !restricted && (!selecting || links.length > 0));
+  if (scanningAll && !R.scanOptions.hidden) showScanPanel(null);
+  R.optionsBtn.disabled = scanningAll;
+  renderScanTools(scan, busy, deep);
+
+  show(R.scanBatch, scanningAll);
+  if (scanningAll) renderScanBatch(runningBatch ? batch : null, runningBatch ? batch.total : links.length);
+  show(R.scanCard, links.length > 0);
+  if (!links.length) R.scanLinks.open = false;
+  const linkDisabled = busy || scan?.status !== 'done' || (S.helper?.status === 'missing' && !R.linkBrowser.checked);
+  R.scanAll.disabled = linkDisabled;
+  R.scanSummary.textContent = `Video links (${links.length})`;
+  syncList(R.scanRows, links, link => link.url, createScanLink, (row, link) => {
+    const active = link.url === checking;
+    row._name.textContent = link.title || link.url;
+    row._name.title = link.url;
+    row._host.textContent = active && link.progress ? link.progress : hostnameOf(link.url);
+    row._check.setAttribute('aria-description', `${row._name.textContent} · ${row._host.textContent}`);
+    const error = !active && link.status === 'error' ? link.error || 'Couldn’t check this link.' : '';
+    if (row._error.textContent !== error) row._error.textContent = error;
+    row._check.disabled = linkDisabled;
+    row._check.textContent = active ? 'Checking…' : error ? 'Try again' : link.parent ? 'Check player' : 'Check qualities';
+  });
+  return scanning;
+}
+
 async function findQualities() {
-  const id = S.tab.id;
-  R.qualities.disabled = true;
+  if (tabId !== S.tab.id || onCurrentPage(qualityRequest)) return;
+  const request = qualityRequest = { id: S.tab.id, page: S.tab.url };
+  render();
   try {
     const message = await call('find_qualities');
-    if (message && S.tab.id === id) toast(message);
+    if (message && onCurrentPage(request)) toast(message);
   } catch (e) {
-    toast(e.message);
+    if (onCurrentPage(request)) toast(e.message);
   } finally {
-    R.qualities.disabled = false;
+    if (request === qualityRequest) qualityRequest = null;
+    render();
   }
 }
 
@@ -400,7 +671,8 @@ function metaChips(m, sizeBytes) {
 
 function typeTags(m) {
   const tags = [];
-  if (m.type === 'hls') tags.push(m.is_master ? 'hls' : 'm3u8');
+  if (m.gif) tags.push('GIF');
+  else if (m.type === 'hls') tags.push(m.is_master ? 'hls' : 'm3u8');
   else if (m.type === 'dash') tags.push('mpd');
   else if (m.type === 'http') tags.push('http');
   else if (m.type === 'ytdlp') tags.push('fmt');
@@ -513,17 +785,23 @@ function onMenuChoice(m, value, filename, el) {
     send('set_default_action', { action: what, page_url: m.page_url });
     toast(what === 'download_audio' ? `Audio only for ${baseDomain(hostnameOf(m.page_url))}` : `Default action: ${ACTION_UI[what].label}`);
   } else if (kind === 'open') {
+    if (what === 'discord') openDiscordSettings();
     if (what === 'part') openPartForm(el);
     if (what === 'smartnaming') openPage('ui/smartnaming.html');
     if (what === 'details') openPage(`ui/details.html?tab_id=${m.tab_id}&media_hash=${encodeURIComponent(m.hash)}`);
   }
 }
 
-function buildMenuOptions(select, current) {
+function buildMenuOptions(select, current, gif) {
   const check = (a) => (a === current ? '✓ ' : '  ');
-  const items = [
-    ['', ''],
-    [`set:download`, `${check('download')}Download Audio & Video`],
+  const actions = gif ? [
+    ['do:download_gif', '  Save GIF'],
+    S.discordConfigured ? ['do:save_and_send', '  Save & send to Discord…'] : ['open:discord', '  Set up Discord…'],
+    ['-'],
+    ['do:download', '  Download video'],
+    ['do:download_as', '  Download video as…'],
+  ] : [
+    ['set:download', `${check('download')}Download Audio & Video`],
     ['-'],
     ['do:download_as', '  Download As…'],
     ['set:download_as', `${check('download_as')}Always Download As…`],
@@ -531,9 +809,13 @@ function buildMenuOptions(select, current) {
     ['-'],
     ['do:download_audio', '  Download Audio'],
     ['set:download_audio', `${check('download_audio')}Always audio only for this website`],
+  ];
+  const items = [
+    ['', ''],
+    ...actions,
     ['-'],
     ['do:copy', '  Copy URL'],
-    ['set:copy', `${check('copy')}Always copy URL`],
+    ...(!gif ? [['set:copy', `${check('copy')}Always copy URL`]] : []),
     ['-'],
     ['open:smartnaming', '  Smartnaming'],
     ['open:details', '  Details'],
@@ -553,7 +835,7 @@ function buildMenuOptions(select, current) {
 
 function variantLabel(v) {
   const bits = [v.label || 'default'];
-  if (v.extension && v.height) bits.push(v.extension.toUpperCase());
+  if (v.extension && (v.height || v.quality_name)) bits.push(v.extension.toUpperCase());
   if (v.playing) bits.push('player source');
   const codec = codecName(v.codecs);
   if (codec && v.height) bits.push(codec);
@@ -568,7 +850,7 @@ function updateMediaCard(el, m) {
   const action = actionFor(m);
   const v = m.variants?.[m.selected || 0] || null;
   const ext = outputExtension(m, action, v, settings);
-  const size = v?.size || m.size || null;
+  const size = action === 'download_gif' ? null : v?.size || m.size || null;
 
   setThumb(r, m.hash, m.thumbnail_url);
   r.meta.replaceChildren(...metaChips(m, size));
@@ -577,7 +859,7 @@ function updateMediaCard(el, m) {
   r.pick.disabled = !!m.has_drm;
   el.classList.toggle('picked', r.pick.checked);
   const saved = S.completed.find((c) => c.status === 'finished' && c.media_hash === m.hash && c.kind !== 'reencode'
-    && (m.type !== 'http' || c.media_url === mediaUrl(m)));
+    && (m.type !== 'http' || c.media_url === mediaUrl(m)) && (!m.gif || c.action === action));
   r.tags.replaceChildren(...typeTags(m));
   if (m.from_link) r.tags.prepend(h('span', { class: 'tag', title: 'Added from a link' }, 'link'));
   if (saved) r.tags.append(h('span', { class: 'tag saved', title: `Already downloaded: ${saved.filename}` }, '✓ saved'));
@@ -601,6 +883,10 @@ function updateMediaCard(el, m) {
     r.size.hidden = false;
     r.size.textContent = v.label || `${v.height}p`;
     r.size.setAttribute('quality', qualityClass(v.height));
+  } else if (v?.quality_name) {
+    r.size.hidden = false;
+    r.size.textContent = v.quality_name;
+    r.size.removeAttribute('quality');
   } else if (v?.bandwidth) {
     r.size.hidden = false;
     r.size.textContent = formatBitrate(v.bandwidth);
@@ -619,15 +905,17 @@ function updateMediaCard(el, m) {
     r.mainBtn.replaceChildren(icon(ui.icon), h('span', {}, ui.label));
     r.mainBtn.dataset.action = action;
   }
-  if (r.menuSelect.dataset.action !== action) {
-    buildMenuOptions(r.menuSelect, action);
-    r.menuSelect.dataset.action = action;
+  const menuKey = m.gif ? 'gif-' + S.discordConfigured : action;
+  if (r.menuSelect.dataset.action !== menuKey) {
+    buildMenuOptions(r.menuSelect, action, m.gif);
+    r.menuSelect.dataset.action = menuKey;
   }
   // Download part…: not for live streams or protected media.
   const partItem = r.menuSelect.querySelector('option[value="open:part"]');
   if (partItem) partItem.hidden = partItem.disabled = !!(m.live || m.has_drm);
   if (el._part && (m.live || m.has_drm)) show(el._part.root, false);
-  const tip = m.manifest_error ? `Manifest not readable here (${m.manifest_error}); the helper will try anyway.` : `${ACTION_UI[action].label} (${v?.label || ext})`;
+  const tip = action === 'download_gif' ? 'Save GIF as a looping animation' :
+    m.manifest_error ? `Manifest not readable here (${m.manifest_error}); the helper will try anyway.` : `${ACTION_UI[action].label} (${v?.label || ext})`;
   r.mainBtn.setAttribute('tooltip', tip);
   r.mainBtn.setAttribute('aria-label', tip);
 }
@@ -806,7 +1094,8 @@ function updateJobCard(el, job) {
       break;
     }
     case 'processing':
-      left = pct != null && pct < 100 ? `Processing… ${pct.toFixed(0)}%` : 'Processing…';
+      left = job.action === 'download_gif' ? 'Creating GIF…' : 'Processing…';
+      if (pct != null && pct < 100) left += ` ${pct.toFixed(0)}%`;
       undefinedBar = pct == null || pct >= 100;
       break;
     case 'recording':
@@ -1164,6 +1453,7 @@ function createDone() {
       (r.origin = h('button', { class: 'origin tip-up-right', tooltip: 'Open source tab' }, (r.fav = h('div', { class: 'favicon' })), (r.host = h('span', {})))),
     ),
     (r.tools = h('div', { class: 'tools' },
+      (r.discord = h('button', { class: 'discord tip-up-left', hidden: true }, icon('send'))),
       (r.retry = h('button', { tooltip: 'Retry download', 'aria-label': 'Retry download', class: 'retry tip-up-left' }, icon('retry'), h('span', { class: 'label' }, 'Retry'))),
       (r.copy = h('button', { tooltip: 'Copy error details', class: 'tip-up-left' }, icon('copy'))),
       (r.rm = h('button', { tooltip: 'Delete file (to Recycle Bin)', class: 'tip-up-left' }, icon('trash'))),
@@ -1178,6 +1468,19 @@ function createDone() {
     updateDone(el, el._c);
   });
   const id = () => el._c.id;
+  r.discord.addEventListener('click', async () => {
+    if (!S.discordConfigured) return openDiscordSettings();
+    const question = el._c.discord_sent ? 'Send this GIF to Discord again?' : 'Send this GIF to your configured Discord channel?';
+    if (!confirm(question)) return;
+    r.discord.disabled = true;
+    try {
+      discordResult(await call('send_discord', { completed_id: id() }));
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      r.discord.disabled = false;
+    }
+  });
   r.origin.addEventListener('click', () => send('open_tab', { url: el._c.page_url }));
   r.retry.addEventListener('click', () => call('retry', { completed_id: id() }).catch((e) => toast(e.message)));
   r.copy.addEventListener('click', () => {
@@ -1209,7 +1512,8 @@ function updateDone(el, c) {
   const failed = c.status === 'failed';
   el.classList.toggle('failed', failed);
   r.fname.textContent = c.filename ? (c.filename.includes('.') || !c.ext ? c.filename : `${c.filename}.${c.ext}`) : c.title || 'download';
-  r.sub.textContent = failed ? '' : [formatBytes(c.size), c.quality_label, c.dir ? `in ${folderName(c.dir)}` : ''].filter(Boolean).join(' · ');
+  const shared = c.discord_sending ? 'Sending…' : c.discord_sent ? 'Sent to Discord' : '';
+  r.sub.textContent = failed ? '' : [shared, formatBytes(c.size), c.quality_label, c.dir ? `in ${folderName(c.dir)}` : ''].filter(Boolean).join(' · ');
   r.sub.title = c.path || '';
   show(r.sub, !failed);
   const playable = !failed && !!c.path;
@@ -1237,7 +1541,12 @@ function updateDone(el, c) {
   show(r.retry, failed || c.kind !== 'reencode');
   show(r.copy, failed);
   show(r.rm, !failed && !!c.path);
-  show(r.notPlaying, !failed && !!c.path && c.kind !== 'reencode' && !/\.(mp3|m4a|ogg|opus|wav|flac)$/i.test(c.path));
+  show(r.discord, playable && c.action === 'download_gif');
+  r.discord.disabled = !!c.discord_sending;
+  const discordLabel = !S.discordConfigured ? 'Set up Discord' : c.discord_sending ? 'Sending…' : 'Send to Discord';
+  r.discord.setAttribute('tooltip', discordLabel);
+  r.discord.setAttribute('aria-label', discordLabel);
+  show(r.notPlaying, !failed && !!c.path && c.kind !== 'reencode' && !/\.(gif|mp3|m4a|ogg|opus|wav|flac)$/i.test(c.path));
   show(r.combo, !failed && !!c.path);
 }
 
@@ -1299,10 +1608,6 @@ function render() {
   applyAppearance(settings);
   if (!R.viewMain.hidden) renderMain();
   if (R.viewSettings && !R.viewSettings.hidden) renderSettings();
-}
-
-function isRestrictedUrl(url) {
-  return !url || /^(chrome|brave|edge|about|chrome-extension|devtools|view-source):/i.test(url) || /chromewebstore\.google\.com|chrome\.google\.com\/webstore/i.test(url);
 }
 
 function renderMain() {
@@ -1374,18 +1679,20 @@ function renderMain() {
   R.batchText.textContent = `Download ${n} selected`;
   R.listTools.classList.toggle('selecting', n > 0);
   // Nothing to scan on browser pages (e.g. a new tab): a link is the only way in.
-  if (!linkAutoOpened && DOCK === 'popup' && isRestrictedUrl(S.tab.url) && !items.length) {
+  const restricted = isRestrictedUrl(S.tab.url);
+  if (!linkAutoOpened && DOCK === 'popup' && restricted && !items.length) {
     linkAutoOpened = true;
     linkOpen = true;
     setTimeout(() => R.linkInput.focus(), 0);
   }
   renderLink();
-  const canScan = !n && !linkOpen && !isRestrictedUrl(S.tab.url) && media.some(m => canFindQualities(m, settings.preferred_quality));
-  show(R.qualities, canScan);
-  R.qualities.disabled = S.tab.probe?.status === 'running';
-  show(R.listTools, canScan || pickMode || !R.linkBtn.hidden);
+  const links = restricted ? [] : S.tab.scan?.links || [];
+  const nothing = !items.length && !links.length;
+  const scanning = renderDiscovery(links, nothing, n > 0, restricted);
+  const canFind = !n && !linkOpen && !restricted && media.some(m => canFindQualities(m, settings.preferred_quality));
+  show(R.qualities, canFind);
+  show(R.listTools, (!nothing && !restricted) || pickMode || !R.linkBtn.hidden);
 
-  const nothing = items.length === 0;
   const probe = S.tab.probe;
   const listing = S.tab.listing;
   const listingRunning = listing?.status === 'running' && Date.now() - listing.at < 160_000;
@@ -1399,27 +1706,42 @@ function renderMain() {
   R.probingText.textContent = listingRunning ? 'Listing the playlist’s videos…' : probeRunning ? 'Analysing page with yt-dlp…' : listingFailed ? `Playlist: ${listing.error}` : '';
   if (nothing) {
     R.loadingSub.className = 'sub';
-    show(R.probeRetry, probe?.status === 'error' && !isRestrictedUrl(S.tab.url));
-    if (isRestrictedUrl(S.tab.url)) {
+    // An ordinary page with no videos is a valid empty scan, even when
+    // yt-dlp calls that page unsupported.
+    const probeFailed = probe?.status === 'error' &&
+      !(S.tab.scan?.status === 'done' && /unsupported URL|URL isn.t supported/i.test(probe.error));
+    show(R.probeRetry, probeFailed && !scanning && !restricted && helper.status !== 'missing');
+    if (restricted) {
       R.loadingText.textContent = 'Nothing to detect on this page.';
-      R.loadingSub.textContent = R.linkBtn.hidden ? 'Browser pages and the extension store can’t be scanned.' : 'Browser pages can’t be scanned. Paste a link above to download from it.';
+      R.loadingSub.textContent = R.linkBtn.hidden ? 'Only regular web pages can be scanned.' : 'This page can’t be scanned. Paste a video link above.';
+    } else if (scanning) {
+      R.loadingText.textContent = 'Looking for videos…';
+      R.loadingSub.textContent = '';
     } else if (listingRunning) {
       R.loadingText.textContent = 'Listing the playlist’s videos…';
       R.loadingSub.textContent = '';
     } else if (probe?.status === 'running') {
       R.loadingText.textContent = 'Analysing page with yt-dlp…';
       R.loadingSub.textContent = '';
+    } else if (probeFailed) {
+      R.loadingText.textContent = S.tab.scan ? 'Page analysis failed' : 'Try scanning this page';
+      R.loadingSub.textContent = `yt-dlp: ${probe.error}`;
+      R.loadingSub.classList.add('error');
+    } else if (S.tab.scan) {
+      R.loadingText.textContent = S.tab.scan.status === 'error' ? 'Couldn’t scan this page' : 'Scan complete';
+      R.loadingSub.textContent = '';
     } else {
-      R.loadingText.textContent = 'Waiting for media…';
-      if (probe?.status === 'error') {
-        R.loadingSub.textContent = `yt-dlp: ${probe.error}`;
-        R.loadingSub.classList.add('error');
-      } else {
-        R.loadingSub.textContent = 'Play the video to detect it.';
-      }
+      R.loadingText.textContent = 'Find videos on this page';
+      R.loadingSub.textContent = 'Scan for videos and quality options without starting playback.';
     }
   }
   show(R.nomedia, showNomedia);
+  if (showNomedia) {
+    show(R.nomediaActions, !restricted);
+    R.nomediaDesc.textContent = restricted
+      ? 'Open a regular web page to scan it, or paste a video link in the panel.'
+      : 'Try Scan page after scrolling to the video. If the player needs to load first, Deep scan can check it in a temporary muted tab.';
+  }
 
   const completed = settings.show_transient_history ? S.completed : [];
   syncList(R.downloadedContainer, completed, (c) => c.id, createDone, updateDone);
@@ -1535,6 +1857,7 @@ function langPreference(key) {
 }
 
 const SECTION_ICONS = {
+  Discord: 'send',
   Version: 'info', 'Local helper': 'plug', Downloads: 'download', 'YouTube & supported sites': 'globe', Languages: 'languages',
   'Private browsing': 'eye_off', History: 'history', Appearance: 'palette', Behavior: 'sliders', Controls: 'power',
 };
@@ -1577,6 +1900,54 @@ function settingsNav(scroll) {
   scroll.addEventListener('scroll', () => (frame ||= requestAnimationFrame(mark)), { passive: true });
   requestAnimationFrame(mark);
   return nav;
+}
+
+function openDiscordSettings() {
+  showSettings(true);
+  document.getElementById('section-discord').scrollIntoView({ block: 'start' });
+  R.settings.webhook.focus({ preventScroll: true });
+}
+
+function discordSettings(refs) {
+  const input = refs.webhook = h('input', {
+    type: 'password', autocomplete: 'off', spellcheck: 'false', maxlength: '512',
+    'aria-label': 'Discord webhook URL', placeholder: 'Paste Discord webhook URL',
+  });
+  const status = h('p', { class: 'muted', role: 'status' });
+  const error = h('p', { class: 'error', role: 'alert', hidden: true });
+  const save = h('button', { class: 'primary', disabled: true }, 'Save webhook');
+  const remove = h('button', {}, 'Remove');
+  input.addEventListener('input', () => {
+    save.disabled = !input.value.trim();
+    show(error, false);
+  });
+  async function update(value) {
+    save.disabled = remove.disabled = input.disabled = true;
+    show(error, false);
+    try {
+      await call('configure_discord', { webhook: value });
+      input.value = '';
+      toast(value ? 'Discord webhook saved' : 'Discord webhook removed');
+    } catch (e) {
+      error.textContent = e.message;
+      show(error, true);
+    } finally {
+      remove.disabled = input.disabled = false;
+      save.disabled = !input.value.trim();
+    }
+  }
+  save.addEventListener('click', () => update(input.value.trim()));
+  remove.addEventListener('click', () => update(null));
+  updaters.push(() => {
+    status.textContent = S.discordConfigured ? 'Webhook saved on this device' : 'No webhook configured';
+    save.textContent = S.discordConfigured ? 'Replace webhook' : 'Save webhook';
+    show(remove, S.discordConfigured);
+  });
+  return card('Discord', h('div', { class: 'group' },
+    h('p', {}, 'Send X GIFs to a channel you choose. Copy the webhook URL from Discord’s channel settings under Integrations.'),
+    status, input, error, h('div', { class: 'row' }, save, remove),
+    h('p', { class: 'muted' }, 'Keep this URL private. Only the Discord action uploads a GIF. Save GIF always stays local.'),
+  ));
 }
 
 function buildSettings() {
@@ -1667,6 +2038,7 @@ function buildSettings() {
         h('button', { onclick: () => openPage('ui/smartnaming.html') }, 'Smartnaming'),
       ),
     ),
+    discordSettings(R2),
     card('YouTube & supported sites',
       h('div', { class: 'group' },
         bindCheckbox('auto_probe_sites', 'Automatically analyse pages of supported sites (YouTube, Vimeo, X, TikTok, Instagram…) with yt-dlp'),
@@ -1790,6 +2162,10 @@ function ytdlpText(info) {
 
 function showSettings(visible) {
   if (!R.viewSettings) buildSettings();
+  if (!visible) {
+    R.settings.webhook.value = '';
+    R.settings.webhook.dispatchEvent(new Event('input'));
+  }
   show(R.viewSettings, visible);
   show(R.viewMain, !visible);
   render();
@@ -1832,6 +2208,8 @@ async function main() {
       if (info.windowId !== windowId) return;
       tabId = info.tabId;
       showNomedia = false;
+      R.scanLinks.open = false;
+      showScanPanel(null);
       send('set_tab', { tab_id: tabId });
     });
   }

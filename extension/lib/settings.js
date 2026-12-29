@@ -57,6 +57,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
 
   // Ask the local helper (yt-dlp) to analyse pages of supported sites automatically.
   auto_probe_sites: true,
+  // Deep scan and individual links only. Never activate the original tab.
+  browser_link_scan: true,
+  active_player_scan: true,
+  // Opt in because a player may save the last resolution tried.
+  quality_option_scan: false,
   // Ignore direct media files smaller than this (filters out ads, sounds, thumbnails).
   min_file_size_kb: 300,
 

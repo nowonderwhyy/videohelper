@@ -1,4 +1,4 @@
-"""VideoHelper download tests. The local HLS test needs yt-dlp and ffmpeg."""
+"""VideoHelper download tests. Local integration tests need yt-dlp and ffmpeg."""
 
 import importlib.util
 import io
@@ -107,6 +107,217 @@ class HelperTests(unittest.TestCase):
         self.assertFalse(mixed["has_drm"])
         self.assertEqual([f["has_drm"] for f in mixed["formats"]], [True, False])
         self.assertFalse(self.host.summarize_info({})["has_drm"])
+
+    def test_probe_recognizes_only_unprotected_x_gif_urls(self):
+        probe = self.host.summarize_info
+        url = "https://video.twimg.com/tweet_video/A-B_123.mp4?tag=17"
+        self.assertEqual(probe({"url": url})["gif_url"], url)
+        self.assertEqual(probe({"formats": [{"url": url}]})["gif_url"], url)
+        for info in [
+            {"url": url.replace("tweet_video", "ext_tw_video/123/pu/vid")},
+            {"url": url.replace("video.twimg.com", "video.twimg.com.example.org")},
+            {"url": url.replace("https:", "http:")},
+            {"has_drm": True, "formats": [{"url": url}]},
+            {"url": url, "formats": [{"url": url, "has_drm": True}, {"ext": "mp4"}]},
+        ]:
+            with self.subTest(info=info):
+                self.assertIsNone(probe(info)["gif_url"])
+
+    def test_gif_requires_explicit_request_and_ffmpeg(self):
+        host = self.host
+        spec = dict(job_id="missing", url="https://video.twimg.com/tweet_video/abc.mp4", ext="gif")
+        self.assertEqual(host.YtdlpJob(spec).expected_exts(), {"mp4"})
+        with patch.object(host, "event") as event, patch.object(host, "FFMPEG", None), \
+                patch.object(host, "spawn_ytdlp") as download:
+            host.YtdlpJob(dict(spec, gif=True))._run_safe()
+            self.assertEqual(event.call_args.args[0], "job_failed")
+            self.assertIn("ffmpeg", event.call_args.kwargs["error"])
+            download.assert_not_called()
+        self.assertFalse(host.job_temp_dir("missing").exists())
+
+    def test_cancelled_or_failed_encoding_discards_only_staged_files(self):
+        host = self.host
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                out = self.root / ("cancel" if cancel else "failure")
+                job = host.YtdlpJob(dict(job_id=out.name, url="http://127.0.0.1/video.mp4",
+                                         filename="loop", output_dir=str(out), gif=True))
+
+                def download(*args, **kwargs):
+                    source = job.datadir / "loop.mp4"
+                    source.write_bytes(b"source")
+                    return Mock(stdout=io.StringIO(f"VHFILE {source}\n"), stderr=io.StringIO(), returncode=0)
+
+                def encode(args):
+                    dest = Path(args[-1])
+                    dest.write_bytes(b"incomplete")
+                    proc = Mock(returncode=0)
+                    proc.communicate.return_value = ("", "")
+                    if dest.suffix == ".gif":
+                        # A different download finished after this job began.
+                        (out / "loop.mp4").write_bytes(b"other")
+                        proc.returncode = 1
+                        proc.communicate.return_value = ("", "Conversion failed")
+                        if cancel:
+                            job.cancel()
+                    return proc
+
+                events = []
+                with patch.multiple(host, FFMPEG="ffmpeg", spawn=encode, spawn_ytdlp=download,
+                                    tool_versions=lambda: (None, None), event=lambda name, **kw: events.append(name)):
+                    job._run_safe()
+                self.assertEqual(events[-1], "job_cancelled" if cancel else "job_failed")
+                self.assertNotIn("job_finished", events)
+                self.assertFalse(host.job_temp_dir(job.id).exists())
+                self.assertEqual({p.name for p in out.iterdir()}, {"loop.mp4"})
+                self.assertEqual((out / "loop.mp4").read_bytes(), b"other")
+
+    @unittest.skipUnless(importlib.util.find_spec("yt_dlp") and shutil.which("ffmpeg"),
+                         "needs yt-dlp and ffmpeg")
+    def test_gif_download_saves_only_the_looping_animation(self):
+        host = self.host
+        out = self.root / "gifs"
+        out.mkdir()
+        (out / "loop.gif").write_bytes(b"existing GIF")
+        (out / "loop (1).mp4").write_bytes(b"unrelated video")
+        video = subprocess.check_output([
+            shutil.which("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=10:d=1",
+            "-c:v", "mpeg4", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "-",
+        ], timeout=30)
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.headers.get("Referer") != "https://x.com/":
+                    return self.send_error(403)
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(video)))
+                self.end_headers()
+                self.wfile.write(video)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        spec = dict(job_id="gif", url=f"http://127.0.0.1:{server.server_port}/tweet_video/abc.mp4",
+                    headers={"Referer": "https://x.com/"}, filename="loop", output_dir=str(out),
+                    gif=True, ext="gif", audio_only=False)
+        events = []
+        base_args = host.ytdlp_base_args
+        with patch.multiple(host, PYTHON=sys.executable, FFMPEG=shutil.which("ffmpeg"),
+                            event=lambda name, **fields: events.append((name, fields)),
+                            ytdlp_base_args=lambda url: base_args(url) + ["--ignore-config"]):
+            host.YtdlpJob(spec)._run_safe()
+        self.assertEqual(events[-1][0], "job_finished", events[-1])
+        self.assertTrue(any(fields.get("phase") == "processing" for _, fields in events))
+        self.assertEqual(events[-1][1]["filename"], "loop (1).gif")
+        self.assertEqual({p.name for p in out.iterdir()}, {"loop.gif", "loop (1).mp4", "loop (1).gif"})
+        self.assertEqual((out / "loop.gif").read_bytes(), b"existing GIF")
+        self.assertEqual((out / "loop (1).mp4").read_bytes(), b"unrelated video")
+        self.assertFalse(host.job_temp_dir("gif").exists())
+        data = (out / "loop (1).gif").read_bytes()
+        self.assertTrue(data.startswith(b"GIF89a"))
+        self.assertIn(b"NETSCAPE2.0\x03\x01\x00\x00", data)  # infinite loop
+        frames = subprocess.check_output([
+            shutil.which("ffmpeg"), "-v", "error", "-i", events[-1][1]["path"], "-f", "framemd5", "-",
+        ], timeout=30)
+        hashes = {line.split(b",")[-1] for line in frames.splitlines() if not line.startswith(b"#")}
+        self.assertEqual(len(hashes), 10)
+
+    def discord_request(self, data=b"GIF89a" + bytes(20)):
+        path = self.root / "private title.gif"
+        path.write_bytes(data)
+        return dict(id=9, cmd="discord_upload", webhook_url="https://discord.com/api/webhooks/123/FAKE_secret-7",
+                    path=str(path))
+
+    def test_discord_sends_only_the_gif_in_a_single_streaming_request(self):
+        host = self.host
+        for thread, signature in [("", b"GIF87a"), ("?thread_id=876", b"GIF89a")]:
+            data = signature + bytes(range(256)) * 600
+            msg = self.discord_request(data)
+            msg["webhook_url"] += thread
+            chunks = []
+            response = io.BytesIO(b'{"id":"234","content":"server data"}')
+            response.status = 200
+            with patch.object(host.http.client, "HTTPSConnection") as connect, patch.object(host, "send") as send:
+                conn = connect.return_value
+                conn.request.side_effect = lambda *args, **kw: chunks.extend(kw["body"])
+                conn.getresponse.return_value = response
+                host.handle(msg)
+            send.assert_called_once_with({"id": 9, "ok": True, "result": {"sent": True}})
+            connect.assert_called_once_with("discord.com", timeout=60)
+            conn.request.assert_called_once()
+            conn.close.assert_called_once()
+            target = "/api/webhooks/123/FAKE_secret-7" + thread + ("&" if thread else "?") + "wait=true"
+            self.assertEqual(conn.request.call_args.args, ("POST", target))
+            headers = conn.request.call_args.kwargs["headers"]
+            boundary = headers["Content-Type"].split("multipart/form-data; boundary=")[1].encode("ascii")
+            self.assertTrue(boundary)
+            self.assertLessEqual(max(map(len, chunks)), 64 * 1024)
+            body = b"".join(chunks)
+            self.assertEqual(len(body), int(headers["Content-Length"]))
+            self.assertEqual(body, b"--" + boundary +
+                             b'\r\nContent-Disposition: form-data; name="files[0]"; filename="animation.gif"\r\n'
+                             b"Content-Type: image/gif\r\n\r\n" + data + b"\r\n--" + boundary + b"--\r\n")
+
+    def test_discord_invalid_inputs_do_not_connect(self):
+        host = self.host
+        msg = self.discord_request()
+        url = msg["webhook_url"]
+        folder = self.root / "folder.gif"
+        folder.mkdir()
+        invalid = self.root / "invalid.gif"
+        invalid.write_bytes(b"not an animation")
+        wrong = self.root / "wrong.mp4"
+        wrong.write_bytes(b"GIF89a")
+        bad_urls = [None, url.replace("https:", "http:"), url.replace("discord.com", "discord.com.example.org"),
+                    url.replace("discord.com", "member@discord.com"), url.replace("123", "abc"),
+                    url + "/more", url + "\r\nX: 1", url + "?thread_id=bad", url + "?thread_id=12&wait=false",
+                    url + "#fragment", url + "%2f"]
+        bad_paths = [None, "relative.gif", str(folder), str(invalid), str(wrong), str(self.root / "absent.gif"),
+                     r"\\127.0.0.1\share\private.gif"]
+        with patch.object(host.http.client, "HTTPSConnection") as connect, patch.object(host, "send") as send:
+            for change in [{"webhook_url": u} for u in bad_urls] + [{"path": p} for p in bad_paths]:
+                host.handle({**msg, **change})
+                self.assertFalse(send.call_args.args[0]["ok"])
+            connect.assert_not_called()
+
+    def test_discord_rejections_never_retry_or_expose_secrets(self):
+        host = self.host
+        msg = self.discord_request()
+        private = f'raw-response FAKE_secret-7 {msg["path"]}'
+        for status, code, expected in [
+            (401, None, "webhook"), (403, None, "webhook"), (404, None, "webhook"),
+            (413, None, "size"), (400, 40005, "size"), (429, None, "limiting"),
+            (307, None, "redirect"), (500, None, "confirm"), (204, None, "confirm"),
+            (200, None, "confirm"), (TimeoutError(private), None, "timed out"),
+            (host.http.client.HTTPException(private), None, "confirm"),
+        ]:
+            with self.subTest(status=status), patch.object(host.http.client, "HTTPSConnection") as connect, \
+                    patch.object(host, "send") as send:
+                conn = connect.return_value
+                if isinstance(status, Exception):
+                    conn.getresponse.side_effect = status
+                else:
+                    if status == 413:
+                        conn.request.side_effect = BrokenPipeError(private)  # early rejection
+                    payload = b"" if status in (204, 413) else json.dumps(dict(code=code, message=private)).encode()
+                    response = io.BytesIO(payload)
+                    response.status = status
+                    conn.getresponse.return_value = response
+                host.handle(msg)
+                connect.assert_called_once()
+                conn.request.assert_called_once()
+                conn.close.assert_called_once()
+                reply = send.call_args.args[0]
+                self.assertFalse(reply["ok"])
+                self.assertIn(expected, reply["error"])
+                log = (host.LOG_DIR / "host.log").read_text(encoding="utf-8")
+                for value in ("FAKE_secret-7", "private title.gif", "raw-response"):
+                    self.assertNotIn(value, str(reply) + log)
 
     def test_live_inputs_receive_only_matching_cookies(self):
         host = self.host
