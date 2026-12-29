@@ -97,7 +97,7 @@ export async function onCommand(command) {
   const tab = await activeTab();
   if (!tab) return;
   const t = state.tabs.get(tab.id);
-  const list = t ? sortMedia([...t.media.values()].filter((m) => !m.dismissed && !m.has_drm), state.settings.media_order) : [];
+  const list = t ? sortMedia([...t.media.values()].filter((m) => !m.dismissed && !m.has_drm), state.settings.media_order, t.url) : [];
   if (!list.length) {
     chrome.action.setBadgeText({ tabId: tab.id, text: '0' }).catch(() => {});
     setTimeout(() => {
@@ -134,7 +134,7 @@ export function scheduleMenuRebuild() {
   menuTimer = setTimeout(rebuildMenus, 300);
 }
 
-const ACTION_LABEL = { download: 'Download', download_as: 'Download as…', download_audio: 'Download audio', copy: 'Copy URL' };
+const ACTION_LABEL = { download: 'Download', download_gif: 'Save GIF', download_as: 'Download as…', download_audio: 'Download audio', copy: 'Copy URL' };
 
 async function rebuildMenus() {
   await chrome.contextMenus.removeAll();
@@ -144,7 +144,7 @@ async function rebuildMenus() {
   chrome.contextMenus.create({ id: 'vh_root', title: 'VideoHelper', contexts });
   const tab = await activeTab();
   const t = tab ? state.tabs.get(tab.id) : null;
-  const list = t ? sortMedia([...t.media.values()].filter((m) => !m.dismissed), state.settings.media_order).slice(0, 8) : [];
+  const list = t ? sortMedia([...t.media.values()].filter((m) => !m.dismissed), state.settings.media_order, t.url).slice(0, 8) : [];
   if (!list.length) {
     chrome.contextMenus.create({ id: 'vh_none', parentId: 'vh_root', title: 'No media detected yet', enabled: false, contexts });
   }
@@ -154,8 +154,10 @@ async function rebuildMenus() {
     const id = `vh_media_${i}`;
     menuMedia.set(id, { tabId: m.tab_id, hash: m.hash });
     chrome.contextMenus.create({ id, parentId: 'vh_root', title: `${name}${v?.label ? ` — ${v.label}` : ''}`, contexts, enabled: !m.has_drm });
-    for (const action of ['download', 'download_as', 'download_audio', 'copy']) {
-      chrome.contextMenus.create({ id: `${id}:${action}`, parentId: id, title: ACTION_LABEL[action], contexts });
+    const actions = m.gif ? ['download_gif', 'download', 'download_as', 'copy'] : ['download', 'download_as', 'download_audio', 'copy'];
+    for (const action of actions) {
+      const title = m.gif && action === 'download' ? 'Download video' : ACTION_LABEL[action];
+      chrome.contextMenus.create({ id: `${id}:${action}`, parentId: id, title, contexts });
     }
   });
   chrome.contextMenus.create({ id: 'vh_sep', parentId: 'vh_root', type: 'separator', contexts });

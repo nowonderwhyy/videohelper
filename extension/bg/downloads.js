@@ -3,9 +3,9 @@
 
 import { state, broadcast, addNotification, findMedia } from './state.js';
 import { native } from './native.js';
-import { cookiesFor, nameFor } from './detector.js';
+import { cookiesFor, nameFor, xGifId } from './detector.js';
 import { addHistoryEntry, setSettings } from '../lib/settings.js';
-import { randomId, hostnameOf, baseDomain, formatBytes, partLabel, mediaUrl, mediaHeaders, outputExtension } from '../lib/util.js';
+import { randomId, hostnameOf, defaultMediaAction, formatBytes, partLabel, mediaUrl, mediaHeaders, outputExtension } from '../lib/util.js';
 import { sanitizeFilename, sanitizeSubdir } from '../lib/smartnaming.js';
 
 const ACTIVE = new Set(['starting', 'downloading', 'processing', 'recording']);
@@ -29,9 +29,7 @@ function joinPath(...parts) {
 }
 
 export function actionFor(media) {
-  const s = state.settings;
-  const host = baseDomain(hostnameOf(media.page_url));
-  return s.default_action_per_hostname?.[host] || s.default_action || 'download';
+  return defaultMediaAction(media, state.settings);
 }
 
 function withAudioLanguages(format) {
@@ -86,6 +84,7 @@ function downloadCookies(url, media) {
 async function buildRequest(media, { action, variantIndex, filename, savePath, section }) {
   const s = state.settings;
   const variant = media.variants?.[variantIndex ?? media.selected ?? 0] || null;
+  const gif = action === 'download_gif';
   const audioOnly = action === 'download_audio' || !!variant?.audio_only;
   const ext = outputExtension(media, action, variant, s);
   const base = await defaultDir();
@@ -106,7 +105,8 @@ async function buildRequest(media, { action, variantIndex, filename, savePath, s
     format_sort: media.type === 'ytdlp' && s.preferred_av_muxer === 'mp4' ? 'vcodec:h264,acodec:aac' : null,
     audio_only: audioOnly,
     audio_format: s.audio_format || 'mp3',
-    container: s.preferred_av_muxer || 'mp4',
+    ...(gif ? { gif: true } : {}),
+    container: gif ? 'mp4' : s.preferred_av_muxer || 'mp4',
     output_dir: outputDir,
     filename: part ? partName(filename || media.filename || 'video', part) : sanitizeFilename(filename || media.filename || 'video'),
     ext,
@@ -114,7 +114,7 @@ async function buildRequest(media, { action, variantIndex, filename, savePath, s
     headers,
     cookies,
     cookie_header: url === media.url ? media.cookie_header || null : null,
-    subtitles: s.subtitle_languages?.length ? s.subtitle_languages : [],
+    subtitles: !gif && s.subtitle_languages?.length ? s.subtitle_languages : [],
     section: part,
     ...speedOptions(s),
     ...extraOptions({ youtube: isYouTube, analysed: media.type === 'ytdlp' }, s),
@@ -165,6 +165,11 @@ function partName(name, part) {
 
 const sectionKey = (section) => (section ? `${section.start}-${section.end}` : '');
 
+function outputKind(action) {
+  if (action === 'download_gif') return 'gif';
+  return action === 'download_audio' ? 'audio' : 'video';
+}
+
 function jobFromMedia(media, request, action, variant) {
   return {
     job_id: request.job_id,
@@ -184,9 +189,9 @@ function jobFromMedia(media, request, action, variant) {
     live: !!media.live,
     variant_index: media.selected || 0,
     is_part: !!request.section, // "Download part": can't be paused
-    output_kind: request.audio_only && action === 'download_audio' ? 'audio' : 'video',
-    quality_label: request.audio_only ? `${String(request.audio_format || 'mp3').toUpperCase()} audio` : variant?.label || null,
-    size_estimate: request.audio_only ? null : variant ? variant.size || null : media.size || null,
+    output_kind: outputKind(action),
+    quality_label: request.gif ? 'GIF' : request.audio_only ? `${String(request.audio_format || 'mp3').toUpperCase()} audio` : variant?.label || null,
+    size_estimate: request.gif || request.audio_only ? null : variant ? variant.size || null : media.size || null,
     incognito: !!media.incognito,
     created_at: Date.now(),
     request,
@@ -204,8 +209,11 @@ export async function startMediaAction(media, { action, variantIndex, filename, 
   // Freeze the choice before awaiting a folder picker or cookie lookup. The
   // panel and a later player scan can both change the card in the meantime.
   media = { ...media, selected: variantIndex ?? media.selected ?? 0 };
+  if (action === 'download_gif' && (!media.gif || !xGifId(mediaUrl(media)) || media.live || part || media.variants[media.selected]?.audio_only)) {
+    throw new Error('Choose an animated GIF from X.');
+  }
   // A double click (or the shortcut pressed twice) must not start the same download twice.
-  const kind = action === 'download_audio' ? 'audio' : 'video';
+  const kind = outputKind(action);
   const findRunning = () => action !== 'download_as' && [...state.jobs.values()].find(
     (j) => j.media_hash === media.hash && j.tab_id === media.tab_id && j.output_kind === kind
       && (media.type === 'http' ? j.request?.url === mediaUrl(media) : j.variant_index === media.selected)
@@ -423,6 +431,9 @@ async function launch(job) {
     if (job.kind === 'reencode') {
       await native.request('reencode', { job_id: job.job_id, input: job.request.input }, 30_000);
     } else {
+      if (job.request.gif && !(await native.ensure()).gif) {
+        throw new Error('Restart VideoHelper to load the local helper with GIF support.');
+      }
       // Playlist videos: the browser's cookies are read now, not when they were queued.
       if (job.request.cookie_urls) job.request.cookies = await cookiesFor(job.request.cookie_urls, job.incognito, job.tab_id);
       // resume: continue the partial files of an earlier run of this job.
@@ -752,6 +763,7 @@ export async function retryCompleted(id) {
     media_hash: c.media_hash,
     tab_id: c.tab_id,
     action: c.action,
+    output_kind: outputKind(c.action),
     kind: request.kind || 'ytdlp',
     status: 'queued',
     resume: !!c.resumable,

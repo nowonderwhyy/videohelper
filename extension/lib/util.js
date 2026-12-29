@@ -7,8 +7,17 @@ export function mediaUrl(media, variant = media.variants?.[media.selected || 0])
   return media.url || media.page_url;
 }
 
+// X serves silent GIFs as MP4. Keep explicit Copy and Save As preferences,
+// but don't try to extract audio from a GIF.
+export function defaultMediaAction(media, settings) {
+  const host = baseDomain(hostnameOf(media.page_url));
+  const action = settings.default_action_per_hostname?.[host] || settings.default_action || 'download';
+  return media.gif && (action === 'download' || action === 'download_audio') ? 'download_gif' : action;
+}
+
 // Keep the panel, Save As dialog and native job in agreement.
 export function outputExtension(media, action, variant, settings) {
+  if (action === 'download_gif') return 'gif';
   if (action === 'download_audio' || variant?.audio_only) {
     if (media.type === 'http' && media.audio_source && action !== 'download_audio') return media.extension || settings.audio_format;
     return settings.audio_format || 'mp3';
@@ -20,8 +29,20 @@ export function outputExtension(media, action, variant, settings) {
 }
 
 export function canFindQualities(media, preferredHeight) {
-  if (media.dismissed || media.has_drm || media.audio_source || media.from_link || media.type === 'ytdlp') return false;
+  if (media.dismissed || media.has_drm || media.gif || media.audio_source || media.from_link || media.scan_link || media.type === 'ytdlp') return false;
   return media.type === 'http' || media.variants.length === 1 || !preferredHeight || !media.variants.some(v => v.height >= preferredHeight);
+}
+
+export function isRestrictedUrl(url) {
+  try {
+    const u = new URL(url);
+    return !/^https?:$/.test(u.protocol) || !!u.username || !!u.password ||
+      u.hostname === 'chromewebstore.google.com' ||
+      (u.hostname === 'chrome.google.com' && u.pathname.startsWith('/webstore')) ||
+      (u.hostname === 'microsoftedge.microsoft.com' && u.pathname.startsWith('/addons'));
+  } catch {
+    return true;
+  }
 }
 
 // A different CDN needs at most the referring origin, never the original

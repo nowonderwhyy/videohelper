@@ -11,6 +11,8 @@ export const state = {
   notifications: [], // panel notices, newest first
   previews: new Map(), // media hash -> { image, video } data URLs (not persisted)
   settings: { ...DEFAULT_SETTINGS },
+  discordConfigured: false,
+  discordSending: new Set(),
 };
 
 // Resolves once restoreState() finished; event handlers await it after a worker restart.
@@ -113,6 +115,15 @@ export async function restoreState() {
     const { vh_state } = await chrome.storage.session.get('vh_state');
     if (vh_state) {
       for (const t of vh_state.tabs || []) {
+        // A worker restart ends pending injections and native requests.
+        if (t.scan?.status === 'running') t.scan = null;
+        if (['running', 'stopping'].includes(t.scan?.batch?.status)) t.scan.batch.status = 'interrupted';
+        for (const link of t.scan?.links || []) if (link.status === 'running') {
+          link.status = 'idle';
+          delete link.progress;
+        }
+        if (t.probe?.status === 'running') t.probe = null;
+        if (t.listing?.status === 'running') t.listing = null;
         state.tabs.set(t.id, { ...t, media: new Map(t.media.map((m) => [m.hash, m])), children: new Set(t.children || []) });
       }
       state.completed = vh_state.completed || [];
@@ -197,6 +208,7 @@ export function broadcast() {
 const onChangeHooks = new Set();
 export function onStateChange(fn) {
   onChangeHooks.add(fn);
+  return () => onChangeHooks.delete(fn);
 }
 
 export function sendState(p) {
@@ -230,12 +242,14 @@ export function sendAllPreviews(p) {
   }
 }
 
-export function sortMedia(list, order) {
+export function sortMedia(list, order, pageUrl) {
   const arr = [...list];
   if (order === 'newest') return arr.sort((a, b) => b.discovered_at - a.discovered_at);
   if (order === 'oldest') return arr.sort((a, b) => a.discovered_at - b.discovered_at);
   // smart: site-extracted first, then longest, then biggest, then oldest.
-  const score = (m) => (m.type === 'ytdlp' ? 1 : 0);
+  // A GIF on the open post should precede longer videos in its replies.
+  const post = /\/status\/(\d+)(?:[/?#]|$)/.exec(pageUrl || '')?.[1];
+  const score = m => (m.type === 'ytdlp' || (post && m.post_id === post) ? 1 : 0);
   return arr.sort(
     (a, b) =>
       score(b) - score(a) ||
@@ -250,17 +264,46 @@ function bestSize(m) {
   return m.variants?.[m.selected || 0]?.size || m.size || 0;
 }
 
+function scanMessage(tab) {
+  const videos = [...tab.media.values()].filter(m => !m.from_link && !m.dismissed && !m.audio_source);
+  const count = videos.filter(m => !m.has_drm).length;
+  const choices = videos.filter(m => !m.has_drm && m.variants.length > 1).length;
+  const unreadable = videos.filter(m => !m.has_drm && m.manifest_error).length;
+  const links = tab.scan.links.length;
+  const parts = [];
+  if (count) parts.push(count + (count === 1 ? ' video' : ' videos'));
+  if (count === 1 && choices) parts.push(videos.find(m => !m.has_drm).variants.length + ' quality options');
+  else if (choices) parts.push(choices + ' with quality options');
+  if (unreadable) parts.push(unreadable === 1 ? '1 quality list unavailable' : unreadable + ' quality lists unavailable');
+  if (videos.length > count) parts.push((videos.length - count) + ' protected');
+  if (links) parts.push(links + (links === 1 ? ' link to check' : ' links to check'));
+  if (tab.scan.limited) parts.push('Scan limit reached');
+  if (parts.length) return parts.join(' · ');
+  if (tab.playlists?.some(p => !p.dismissed && p.source === 'page')) return 'Playlist available.';
+  if (tab.probe?.status === 'running') return '';
+  if (tab.scan.hint) return tab.scan.hint;
+  return 'No videos found. Scroll to the video and scan again, or try starting playback.';
+}
+
 export function viewFor(tabId) {
   const tab = state.tabs.get(tabId);
   const settings = state.settings;
-  const media = tab ? sortMedia([...tab.media.values()].filter((m) => !m.dismissed), settings.media_order) : [];
+  const media = tab ? sortMedia([...tab.media.values()].filter((m) => !m.dismissed), settings.media_order, tab.url) : [];
   return {
-    tab: tab ? { id: tab.id, url: tab.url, title: tab.title, favicon_url: tab.favicon_url, incognito: tab.incognito, probe: tab.probe, listing: tab.listing || null, link: tab.link || null } : { id: tabId },
-    media: media.map((m) => ({ ...m, headers: undefined, cookie_header: undefined })),
+    tab: tab ? {
+      id: tab.id, url: tab.url, title: tab.title, favicon_url: tab.favicon_url, incognito: tab.incognito,
+      probe: tab.probe, listing: tab.listing || null, link: tab.link || null,
+      scan: tab.scan?.status === 'done' ? {
+        ...tab.scan, message: scanMessage(tab),
+        links: tab.scan.links.map(({ url, title, status, progress, error, parent }) => ({ url, title, status, progress, error, parent: !!parent })),
+      } : tab.scan || null,
+    } : { id: tabId },
+    media: media.map((m) => ({ ...m, headers: undefined, cookie_header: undefined, link_selector: undefined, scan_link: !!m.scan_link })),
     // Playlist cards: the panel needs the number, title and length of each video.
     playlists: (tab?.playlists || []).filter((p) => !p.dismissed).map((p) => ({ ...p, entries: p.entries.map(({ index, title, duration }) => ({ index, title, duration })) })),
     jobs: [...state.jobs.values()].map((j) => ({ ...j, request: undefined })),
-    completed: state.completed.map((c) => ({ ...c, request: undefined, log_tail: c.log_tail })),
+    completed: state.completed.map((c) => ({ ...c, request: undefined, discord_sending: state.discordSending.has(c.id) })),
+    discordConfigured: state.discordConfigured,
     notifications: state.notifications,
     helper: native.snapshot(),
     settings,

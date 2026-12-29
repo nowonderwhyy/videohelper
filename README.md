@@ -9,7 +9,7 @@
 No remote servers · No watermarks · No premium tier or license checks
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.2.0-0f6cdb?style=flat-square" alt="Version 1.2.0" />
+<img src="https://img.shields.io/badge/version-1.3.0-0f6cdb?style=flat-square" alt="Version 1.3.0" />
   <img src="https://img.shields.io/badge/manifest-V3-2b7a78?style=flat-square" alt="Manifest V3" />
   <img src="https://img.shields.io/badge/browsers-Brave%20%C2%B7%20Chrome%20%C2%B7%20Edge-334155?style=flat-square" alt="Brave, Chrome, Edge" />
   <img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square" alt="Windows" />
@@ -20,6 +20,8 @@ No remote servers · No watermarks · No premium tier or license checks
   <a href="#features">Features</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#scan-before-playback">Scan Before Playback</a> ·
+  <a href="#saving-gifs-on-x">X GIFs &amp; Discord</a> ·
   <a href="#finding-higher-quality-video">Finding Higher Quality Video</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#speed">Speed</a> ·
@@ -45,6 +47,8 @@ VideoHelper detects media directly in your browser tabs and hands downloading, m
 
 | Area | What you get |
 | :--- | :--- |
+| **Scan page & Deep scan** | Find videos and quality options without pressing Play. Check one gallery item or use **Scan all** to check the listed links in sequence. |
+| **X GIFs** | Hover over a GIF in a post or feed and click **Save GIF** for a looping animation. Optionally send a copy to Discord through a webhook you configure. |
 | **Smart Media Detection** | Sniffs direct files (`MP4`, `WebM`, `MP3`…), parses `HLS` (`.m3u8`) and `DASH` (`.mpd`) manifests for every quality, and analyses supported sites (`YouTube`, `Vimeo`, `X`, `TikTok`, `Instagram`, `Reddit`, `Twitch`, `SoundCloud`, `Bandcamp`, `Archive.org`, and more) with `yt-dlp`. Toolbar icon turns blue with a count or live `%` progress badge. |
 | **Popup & Sidebar Panel** | Light and dark themes, thumbnails or short video previews, duration & size chips, quality picker (`4K`, `1080p`, `720p`…), inline renaming, `✓ saved` badges, and a **Complete** list with **Play**, **Show in folder**, **Retry**, **Delete to Recycle Bin**, and **Convert** (H.264/AAC MP4). |
 | **Playlists, Batch & Paste a Link** | Multi-select checkboxes (**Download N selected**) when a page has multiple videos; playlist cards with **Choose videos** into a numbered folder (`01 - Title`, `02 - Title`…, up to 300 videos); and **Paste a link** to download from any URL without opening its page. |
@@ -136,6 +140,45 @@ Your downloaded media files are never touched.
 
 ---
 
+## Scan Before Playback
+
+Press **Alt + ↑** to open the popup or sidebar, even if the toolbar icon is grey. Start with **Scan page**. When a video appears, choose a quality on its card and click **Download**. You can select several cards to download them together.
+
+| What you want to check | What to choose |
+| :--- | :--- |
+| Videos on the current page | **Scan page** reads players, accessible frames, quality menus, metadata, direct links and recent requests. It can fetch HLS or DASH playlists and ask yt-dlp to analyse the page. It never starts playback, changes quality or opens gallery links. Scan again after scrolling to load more items. |
+| A player that loads only after interaction | **Deep scan** opens a fresh copy of the current page in a muted tab. It can find video sources in player settings and API responses, check file types and try the player there. Your original tab stays in place. |
+| One item in a gallery | Under **Video links**, choose **Check qualities**. If yt-dlp misses the video or returns incomplete generic results, VideoHelper can try the link in a temporary muted tab. Browser-only routes such as `#/watch/42` go straight to this check. |
+| All listed items | After **Scan page** or **Deep scan**, choose **Scan all** beside **Video links**. It checks the remaining links one at a time using your scan options. It never starts a download. |
+
+**Scan all** shows progress as links resolve. **Stop** keeps completed results. A site rate limit (HTTP 429) also stops the queue. Wait before trying again. Newly offered embeds stay in the list for **Check player**. Failed links have a **Try again** button.
+
+### Scan options
+
+These settings apply to **Deep scan**, **Check qualities**, **Check player** and **Scan all**.
+
+- **Allow a temporary muted tab** is on by default. Turning it off disables Deep scan and limits link checks to yt-dlp.
+- **Try muted playback if needed** is on by default. It lets VideoHelper scroll to a player, load an embed, try playback or open a quality menu in the copy. Turning it off skips player actions. Sites can still autoplay.
+- **Try quality options** is **off by default** and requires both settings above. If a player only provides a file after a resolution change, VideoHelper can try up to six choices in the inactive copy. This can use extra data and the site may remember the last selection.
+
+Each temporary visit can use bandwidth, count as a view and appear in [browser history](#privacy). Consider the size of the list before choosing **Scan all**. Selecting, moving or unmuting a temporary tab cancels the check and leaves the tab open.
+
+**Scan details** shows local counts, player actions and any reported limits. A menu label such as 1080p needs a usable source before it becomes a download option. Some sites require a visible player, a real click or a sign-in. In those cases, open the video and start playback once. Browser pages and DRM-protected media remain unsupported. See the [scan design, research and limits](docs/page-scan.md).
+
+## Saving GIFs on X
+
+Hover over a GIF in an X post, profile or timeline and click **Save GIF** in the upper right. You can also use the GIF card in VideoHelper. X serves these animations as silent MP4 files. The local helper uses ffmpeg to create a looping `.gif` in your usual download folder. The GIF can be larger than the MP4. To keep the video instead, choose **Download video** from the card menu.
+
+After updating an unpacked installation, let downloads finish, choose **Settings → Controls → Restart extension** and refresh open X tabs. If a GIF is missing, play it once.
+
+### Optional Discord sharing
+
+1. Copy a webhook URL from the Discord channel's **Edit Channel → Integrations → Webhooks**. Keep it private.
+2. In VideoHelper, open **Settings → Discord**, paste the URL and select **Save webhook**. You can replace or remove it here. For a specific thread, append `?thread_id=` and its numeric ID.
+3. Hover over a GIF and choose **Discord**, or use **Save & send to Discord** on its card. Confirm to save locally and upload the GIF as `animation.gif`. For an existing GIF in **Complete**, use the paper plane button to send it without downloading it again.
+
+**Save GIF** stays local. Failed uploads leave your file intact. Check VideoHelper for errors, including channel upload size limits. If delivery is uncertain, check the channel before sending again. Retrying a download or resuming an interrupted session never resends a Discord message.
+
 ## Finding Higher Quality Video
 
 If a video starts at 480p, open VideoHelper and check the quality picker. When the page also advertises 1080p, you can download that file while playback stays at 480p.
@@ -144,7 +187,7 @@ If a video starts at 480p, open VideoHelper and check the quality picker. When t
 2. **Try Find qualities** above the list if the available choices are limited. This checks the player's current Video.js or JW Player sources when available. If no extra resolution turns up, the local helper scans the page with yt-dlp. A new page analysis appears on its own card.
 3. **Choose your default** under **Settings → Downloads → Preferred video quality**. The initial preference is 1080p. An explicit choice in the picker takes priority for that video.
 
-Some sites create a URL only after the player changes quality. If the player, playlist and page analysis all lack the higher resolution, switch quality on the site once and reopen VideoHelper. It never fabricates higher-resolution links. DRM-protected streams remain unsupported.
+If **Scan details** shows only quality labels, review [Scan options](#scan-options) and try **Deep scan** or retry the individual link. The site may still require you to open the player and switch quality yourself. See [how VideoHelper matches quality labels to files](docs/quality-discovery.md).
 
 To update an existing unpacked installation, let any active downloads finish and click **Settings → Restart extension** in VideoHelper. The helper runs from the same folder and reconnects automatically.
 
@@ -175,7 +218,7 @@ VideoHelper is tuned so clicking **Download** feels immediate rather than waitin
 | Optimization | Impact | Notes |
 | :--- | :--- | :--- |
 | **Warm spare `yt-dlp` worker** | **~3× faster starts** (small direct file: `3.9 s → 1.4 s`; cached YouTube: `2.2 s → 1.0 s`) | Keeps one pre-started `yt-dlp` process waiting (~60 MB RAM) while the browser is connected. Disable by setting `"spare_ytdlp": false` in `helper\config.json`. |
-| **In-process analysis + 20-min cache** | **Instant reopen**, downloads begin in `1–2 s` | Keeps `yt-dlp` loaded for `~3–4 s` page analysis and caches results (without cookies) in `%TEMP%\VideoHelper-info` for 20 minutes. **Scan page** / **Try again** always re-analyse fresh. |
+| **In-process analysis + 20-min cache** | **Instant reopen**, downloads begin in `1–2 s` | Keeps `yt-dlp` loaded for `~3–4 s` page analysis and caches results (without cookies) in `%TEMP%\VideoHelper-info` for 20 minutes. **Scan page with yt-dlp** and **Retry yt-dlp** request a fresh analysis. |
 | **Optional `aria2c` chunking** | **Up to 4× throughput** on throttled servers (`1.1 → 4.4 MiB/s` on archive.org) | Splits direct files into 1 MB chunks across multiple connections (**Settings → Downloads → Connections per download**, default `8`). Automatically falls back if a server rejects it; YouTube always uses `yt-dlp`'s own downloader. |
 | **Concurrent stream segments** | Multi-fragment HLS & DASH | Fetches multiple pieces at once. Uncapped transfers use a larger initial read buffer and reduce progress reporting on supported yt-dlp versions. |
 
@@ -188,10 +231,16 @@ On a local 17.46 MiB HLS fixture with 100 segments and eight connections, median
 ## Privacy
 
 > [!NOTE]
-> **Nothing is sent to a VideoHelper server — there isn't one.** Your browser and local helper only talk to the media websites you visit (plus an optional daily `pypi.org` check when *Keep yt-dlp up to date* is enabled).
+> **VideoHelper has no server.** The browser and helper contact media sites, optionally check `pypi.org` for updates, and contact Discord only when you choose to send a GIF. The Discord upload contains the file under a generic filename. It omits your local file path, post URL and browser cookies.
+
+**Temporary tabs** use the same window and browsing mode as the original page. The site can use your signed-in session, run scripts, autoplay, load ads and record views even with muted playback attempts disabled. The tab normally closes after each check. Site preferences, watch history and browser history can persist after it closes.
+
+During a temporary check, VideoHelper looks for media declarations in eligible responses the page receives. With active checks enabled, it can verify the type of a same-origin player file or read up to 32 KiB of its MP4 header to identify the resolution. The local **Scan details** report omits addresses, titles, cookies, headers and response bodies. **Copy details** puts that summary on your clipboard. VideoHelper never uploads it.
 
 | Local data | Where it lives | Retention & control |
 | :--- | :--- | :--- |
+| **Scan results** | Extension session storage, including video and player links and the latest scan report | Tied to the original page. Cleared on navigation or tab close. |
+| **Discord webhook** | Separate entry in the browser profile's local extension storage, outside settings exports, logs and download history. Treat the URL as a secret. | Until you remove or replace it in **Settings → Discord**, reset settings or uninstall. Removing it here does not revoke the webhook on Discord. |
 | **Download history** | Extension local storage | **Off by default** (**Settings → History**); auto-prunes after *N* days and can be cleared anytime. |
 | **Helper log** | `%LOCALAPPDATA%\VideoHelper\host.log` (≤ 1.5 MB) | Commands and errors only — **URLs, titles, video IDs, and file paths are scrubbed** from every line, tracebacks included. Clear anytime in **Settings → Local helper → Clear helper log**. |
 | **Saved page analyses** | `%TEMP%\VideoHelper-info` | Stored without cookies; deleted after 20 minutes, on helper start, after each analysis, and on exit. |
@@ -203,19 +252,21 @@ On a local 17.46 MiB HLS fixture with 100 segments and eight connections, median
 
 ## Testing
 
-Run the regression tests from the repository root with Node.js 22.7+ and Python. The helper integration test uses installed yt-dlp and ffmpeg to generate and serve a small video on the loopback interface. It skips that test when either tool is unavailable.
+Run the regression tests from the repository root with Node.js 22.7+ and Python. Integration tests use yt-dlp and ffmpeg with generated videos served on the loopback interface and skip when either tool is unavailable. Discord tests use simulated responses and never post a message.
 
 ```powershell
 node --test tests/*.test.mjs
 python -B -m unittest discover -s tests -p "test_*.py" -v
 ```
 
+The [local player lab](tests/fixtures/README.md) provides a gallery, scripted players, generated test clips and request counters for checking passive and active scans in Chromium.
+
 ## Limits & Troubleshooting
 
 - **DRM is not supported**: Widevine/PlayReady/FairPlay protected streams (Netflix, Disney+, most paid streaming services) are flagged `⚠️ DRM` and blocked.
 - **YouTube or site changes (e.g., HTTP 403)**: Click **Settings → Local helper → Update yt-dlp** to pull the latest extractors immediately.
 - **YouTube cookies**: Browser cookies are only sent when a video requires login (age-restricted, members-only, private), since signed-in requests often expose fewer downloadable formats.
-- **Nothing detected on a page**: Start playing the video (and skip any ads), or click **No video?** in the toolbar to **Force detection** or **Scan page with yt-dlp**.
+- **Nothing detected on a page?** Try [Scan page](#scan-before-playback), then **Deep scan** if the player needs to load. Open **Scan details** to check for a blocked action, a scan limit or a playlist that could not be read.
 
 ---
 

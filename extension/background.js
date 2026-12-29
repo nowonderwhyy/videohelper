@@ -4,16 +4,18 @@
 import { state, restoreState, setReady, readyPromise, addPanelPort, sendState, sendAllPreviews, broadcast, onStateChange, findMedia, getTab, removeNotification } from './bg/state.js';
 import { native } from './bg/native.js';
 import { pickVariant } from './bg/manifests.js';
-import { initDetector, loadSmartnaming, onTabUrlChanged, clearTab, scheduleProbe, queuePreview, isProbeSite, analyseLink, enrichTab, findQualities } from './bg/detector.js';
+import { initDetector, loadSmartnaming, onTabUrlChanged, clearTab, scheduleProbe, queuePreview, isProbeSite, analyseLink, enrichTab, findQualities, discoverPage, discoverLink, discoverAll, stopDiscoverAll, isXPage, xGifId } from './bg/detector.js';
 import { initDownloads, startMediaAction, stopJob, retryCompleted, completedAction, clearCompleted, reencodeCompleted, redownloadHistory, pump, startBatch, startPlaylist, stopBatch, pauseJob, resumeJob, dropPrivateJobs } from './bg/downloads.js';
 import { initMenus, updateBadges, applyDockMode, onCommand, maybeRebuildMenus, scheduleMenuRebuild, forgetBadge } from './bg/menus.js';
 import { initAutoUpdate } from './bg/autoupdate.js';
+import { configureDiscord, loadDiscord, saveGif, sendToDiscord } from './bg/discord.js';
+import { resetScanStarts } from './bg/scan-start.js';
 import { onSettingsChanged, setSettings, resetSettings, DEFAULT_SETTINGS } from './lib/settings.js';
 import { hostnameOf, baseDomain } from './lib/util.js';
 import { sanitizeFilename } from './lib/smartnaming.js';
 
 setReady(
-  restoreState()
+  Promise.all([restoreState(), resetScanStarts(), loadDiscord().catch(() => console.warn('Discord settings unavailable'))])
     .then(loadSmartnaming)
     .then(() => {
       applyDockMode();
@@ -81,6 +83,15 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
   readyPromise.then(() => onTabUrlChanged(d.tabId, d.url, { spa: true }));
 });
 
+chrome.webNavigation.onReferenceFragmentUpdated.addListener((d) => {
+  if (d.frameId !== 0) return;
+  readyPromise.then(() => {
+    if (/#!?\//.test(d.url) || /#!?\//.test(state.tabs.get(d.tabId)?.url)) {
+      onTabUrlChanged(d.tabId, d.url, { spa: true });
+    }
+  });
+});
+
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   const t = state.tabs.get(tabId);
   if (!t) return;
@@ -91,7 +102,7 @@ chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   }
   if (info.favIconUrl && info.favIconUrl !== t.favicon_url) {
     t.favicon_url = info.favIconUrl;
-    for (const m of t.media.values()) m.favicon_url = info.favIconUrl;
+    for (const m of t.media.values()) if (!m.scan_link) m.favicon_url = info.favIconUrl;
     changed = true;
   }
   if (typeof info.incognito === 'boolean') t.incognito = tab.incognito;
@@ -118,16 +129,18 @@ chrome.windows.onRemoved.addListener(() => {
 // ---- Panels (popup / sidebar) ----------------------------------------------------
 
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== 'panel') return;
+  if (port.name !== 'panel' || !port.sender?.url?.startsWith(chrome.runtime.getURL(''))) return;
   const entry = { port, tabId: null, windowId: null };
   addPanelPort(entry);
+  port.onDisconnect.addListener(() => { entry.closed = true; });
   port.onMessage.addListener((msg) => {
     readyPromise
       .then(() => handlePanelMessage(entry, msg))
       .then((result) => {
-        if (msg.req_id != null) port.postMessage({ type: 'reply', req_id: msg.req_id, ok: true, result: result ?? null });
+        if (!entry.closed && msg.req_id != null) port.postMessage({ type: 'reply', req_id: msg.req_id, ok: true, result: result ?? null });
       })
       .catch((e) => {
+        if (entry.closed) return;
         if (msg.req_id != null) port.postMessage({ type: 'reply', req_id: msg.req_id, ok: false, error: String(e?.message || e) });
         else console.warn('panel command failed', msg.cmd, e);
       });
@@ -148,7 +161,7 @@ async function setPanelTab(entry, tabId) {
     t.incognito = !!tab.incognito;
     if (state.settings.auto_probe_sites && isProbeSite(tab.url) && !t.probe) scheduleProbe(tabId, tab.url, { force: true });
     // Players can populate their source menu after playback begins.
-    if ([...t.media.values()].some(m => m.type === 'http' && !m.audio_source)) enrichTab(tabId).catch(() => {});
+    if (isXPage(tab.url) || [...t.media.values()].some(m => m.type === 'http' && !m.scan_link && !m.audio_source)) enrichTab(tabId).catch(() => {});
   }
   sendState(entry);
   sendAllPreviews(entry);
@@ -173,8 +186,15 @@ async function handlePanelMessage(entry, msg) {
     case 'action': {
       const media = tabMedia(msg.media_hash);
       if (!media) throw new Error('This media is no longer available.');
+      if (msg.action === 'save_and_send') {
+        return saveGif(media, { discord: true, variantIndex: variantIndex(media), filename: msg.filename });
+      }
       return startMediaAction(media, { action: msg.action, variantIndex: variantIndex(media), filename: msg.filename, section: msg.section });
     }
+    case 'configure_discord':
+      return configureDiscord(msg.webhook);
+    case 'send_discord':
+      return sendToDiscord(msg.completed_id);
     case 'select_variant': {
       const media = tabMedia(msg.media_hash);
       const index = media && variantIndex(media);
@@ -261,6 +281,21 @@ async function handlePanelMessage(entry, msg) {
       return;
     case 'find_qualities':
       return findQualities(entry.tabId);
+    case 'discover_page':
+      return discoverPage(entry.tabId);
+    case 'deep_scan':
+      return discoverPage(entry.tabId, { deep: true, browser: msg.browser, active: msg.active, qualities: msg.qualities });
+    case 'discover_link':
+      return discoverLink(entry.tabId, msg.url, { browser: msg.browser, active: msg.active, qualities: msg.qualities });
+    case 'discover_all': {
+      const result = discoverAll(entry.tabId, { browser: msg.browser, active: msg.active, qualities: msg.qualities });
+      sendState(entry);
+      return result;
+    }
+    case 'stop_discover_all':
+      stopDiscoverAll(entry.tabId);
+      sendState(entry);
+      return;
     case 'scan_page': {
       const tab = await chrome.tabs.get(entry.tabId);
       enrichTab(entry.tabId).catch(() => {});
@@ -306,6 +341,7 @@ async function handlePanelMessage(entry, msg) {
       return res;
     }
     case 'reset_settings':
+      await configureDiscord(null);
       await resetSettings();
       return;
     case 'restart':
@@ -328,13 +364,32 @@ async function openOrFocusTab(url) {
   }
 }
 
-// ---- One-shot messages from extension pages (history, details, settings) -----------
+// The inline button can only select an X GIF detected in its own top-level
+// tab. The page never supplies a download path, headers or a native command.
+async function saveXGif(sender, url, discord) {
+  const id = xGifId(url);
+  if (!id || sender.frameId !== 0 || !sender.tab || !isXPage(sender.url)) throw new Error('Invalid X GIF.');
+  const tab = getTab(sender.tab.id);
+  tab.url = sender.url;
+  tab.incognito = !!sender.tab.incognito;
+  await enrichTab(tab.id);
+  const media = [...tab.media.values()].find(m => m.gif && xGifId(m.url) === id);
+  if (!media) throw new Error('Play this GIF and try again.');
+  return saveGif(media, { discord });
+}
+
+// ---- One-shot messages from the X button and extension pages ----------------------
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object' || sender.id !== chrome.runtime.id) return;
   if (msg.type === 'offscreen_copy') return; // handled by the offscreen document
   const run = async () => {
     await readyPromise;
+    if (msg.type === 'x_gif_options' && sender.frameId === 0 && isXPage(sender.url)) {
+      return { discord: state.discordConfigured };
+    }
+    if (msg.type === 'save_x_gif') return saveXGif(sender, msg.url, msg.discord === true);
+    if (!sender.url?.startsWith(chrome.runtime.getURL(''))) throw new Error('Extension page required.');
     switch (msg.type) {
       case 'native':
         return native.request(msg.cmd, msg.args || {}, msg.cmd === 'choose_folder' || msg.cmd === 'choose_save_path' ? 600_000 : 60_000);

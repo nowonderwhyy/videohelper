@@ -33,10 +33,44 @@ body { display: flex; overflow: hidden; }
   box-shadow: 0 1px 3px var(--shadow-color);
   animation: bob 1.2s ease-in-out infinite alternate;
 }
-#loading > p:not(.sub) { font-size: var(--text-lg); font-weight: 600; color: var(--text); }
+#loading > p:first-of-type { font-size: var(--text-lg); font-weight: 600; color: var(--text); }
 #loading .sub { font-size: var(--text-sm); max-width: 320px; color: var(--text-3); }
 #loading .sub.error { color: var(--error); }
-#loading > button { margin-top: 12px; }
+#loading > hbox { margin-top: 12px; gap: var(--spacing-medium); }
+#loading > hbox:not(:has(button:not([hidden]))) { display: none; }
+#loading .scan-page { min-height: 32px; padding-inline: 16px; }
+#scan_status { font-size: var(--text-sm); color: var(--text-2); white-space: pre-line; overflow-wrap: anywhere; }
+#scan_status:empty, #loading .sub:empty { display: none; }
+#scan_status.error { color: var(--error); }
+#loading #scan_status { max-width: 320px; }
+#box_main > #scan_status { margin: var(--spacing-medium) var(--pad-x) 0; }
+
+/* Secondary actions sit on their own line so the main toolbar fits the sidebar. */
+#scan_tools { gap: var(--spacing-small); font-size: var(--text-sm); text-align: left; color: var(--text-2); }
+#box_main > #scan_tools { margin: var(--spacing-small) var(--pad-x) 0; }
+#loading #scan_tools { width: min(100%, 340px); margin-top: var(--spacing-medium); }
+#loading:has(#scan_options:not([hidden])) { padding-block: var(--spacing-medium); }
+#loading:has(#scan_options:not([hidden])) > img { display: none; }
+#loading .scan-controls { justify-content: center; }
+#loading #scan_note { text-align: center; }
+#scan_note { color: var(--text-3); }
+#scan_tools .scan-controls { gap: var(--spacing-small); }
+#scan_tools button { gap: 4px; }
+#scan_tools button.link { padding-inline: 3px; }
+#scan_tools button svg { width: 13px; height: 13px; }
+#scan_tools button[aria-expanded="true"] svg { transform: rotate(180deg); }
+#scan_tools .roundedbox { padding: var(--card-pad); gap: var(--spacing-medium); }
+#scan_options label { display: inline-flex; align-items: center; gap: var(--spacing-medium); color: var(--text); cursor: pointer; }
+#scan_options label:has(:disabled) { color: var(--text-3); cursor: default; }
+#scan_details pre {
+  white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: min(28vh, 170px);
+  font: inherit; line-height: 1.5; user-select: text;
+}
+#scan_details button { align-self: flex-start; }
+@media (max-width: 340px) {
+  #loading { padding-inline: var(--pad-x); }
+  #scan_tools .deep-scan > svg { display: none; }
+}
 @keyframes bob { from { transform: translateY(0); } to { transform: translateY(-3px); } }
 
 #probing { align-items: center; justify-content: center; gap: 8px; margin: 10px var(--pad-x) 0; font-size: var(--text-sm); color: var(--text-3); }
@@ -429,6 +463,9 @@ body { display: flex; overflow: hidden; }
   word-break: break-all;
 }
 #settings-scroll .muted { color: var(--text-3); }
+#section-discord input { width: 100%; }
+#section-discord .error { color: var(--error); }
+.done .tools > .discord { color: var(--accent-text); }
 #settings-scroll .status {
   display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px 2px 8px;
   border-radius: var(--radius-full); background-color: var(--chip); color: var(--text-2);
@@ -519,7 +556,7 @@ body > #toast.leaving { opacity: 0; translate: 0 4px; }
 .media .part-msg.error { opacity: 1; color: light-dark(var(--red-600), var(--red-500)); }
 
 /* ---- batch: multi-select, playlists, links ---- */
-/* Row above the list: "Select all", "Download N selected", "Paste a link". It stays in view while videos are picked. */
+/* Scan and link controls give way to the sticky batch action when videos are picked. */
 #list_tools { align-items: center; flex-wrap: wrap; gap: var(--spacing-medium); margin: var(--spacing-medium) var(--spacing-large) 0; min-height: 1.9rem; }
 #list_tools.selecting {
   position: sticky; top: 0; z-index: 5;
@@ -531,9 +568,39 @@ body > #toast.leaving { opacity: 0; translate: 0 4px; }
 #list_tools .pick-all { display: inline-flex; align-items: center; gap: var(--spacing-small); cursor: pointer; font-size: 0.9rem; white-space: nowrap; }
 #list_tools input[type="checkbox"], .media .pick input, .pl-row input { accent-color: var(--sky-600); margin: 0; cursor: pointer; }
 #list_tools .link-open { font-size: 0.85rem; }
-#list_tools .find-qualities::after { left: 0; transform: translateY(100%); max-width: min(220px, 100vw - 8rem); }
+#list_tools .link-open:last-child { margin-left: auto; }
+#list_tools .scan-page { background-color: var(--accent-soft); border-color: transparent; color: var(--accent-text); }
+#list_tools .scan-page:hover { background-color: var(--accent-soft-hover); }
+#list_tools .scan-page::after { left: 0; transform: translateY(100%); max-width: min(220px, 100vw - 8rem); }
 #list_tools .link-open.active { background-color: var(--theme-control-bg-hover); }
 #list_tools button svg { width: 14px; height: 14px; }
+@media (max-width: 440px) {
+  #list_tools .link-open { padding-inline: 7px; }
+  #list_tools:has(.pick-all:not([hidden])) .link-open:not(.scan-page) svg { display: none; }
+}
+
+/* Scan all is a sibling of the disclosure, so it stays available when closed. */
+#scan_card { position: relative; }
+#scan_all { position: absolute; right: var(--card-pad); top: 6px; }
+#scan_all svg { width: 14px; height: 14px; }
+#scan_links summary { padding: 9px var(--card-pad); font-weight: 600; cursor: pointer; }
+#scan_links .link-count { display: inline-block; max-width: calc(100% - 8rem); vertical-align: top; }
+#scan_all_note { display: block; margin-top: 7px; font-size: var(--text-sm); font-weight: 400; color: var(--text-2); }
+#scan_links .rows { max-height: min(36vh, 260px); overflow-y: auto; }
+#scan_links .scan-link { border-top: 1px solid var(--border); padding: 7px var(--card-pad); gap: var(--spacing-medium); }
+#scan_links .scan-link > vbox { flex-shrink: 1; }
+#scan_links .name, #scan_links .host { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#scan_links .host { color: var(--text-3); font-size: var(--text-sm); }
+#scan_links .error { color: var(--error); font-size: var(--text-sm); overflow-wrap: anywhere; }
+
+/* Outside the scroll area so Stop remains available while using found videos. */
+#scan_batch {
+  gap: var(--spacing-medium); padding: var(--spacing-medium) var(--pad-x);
+  background-color: var(--surface); border-top: 1px solid var(--border);
+}
+#scan_batch > vbox { gap: var(--spacing-small); flex-basis: 0; }
+#scan_batch p { font-size: var(--text-sm); font-variant-numeric: tabular-nums; font-weight: 600; }
+#scan_batch progress { width: 100%; height: 6px; accent-color: var(--accent); }
 
 /* Tick box over the thumbnail of a media card */
 .media .thumb > .pick { display: flex; align-items: flex-start; justify-content: flex-start; padding: var(--spacing-small); cursor: pointer; z-index: 2; }

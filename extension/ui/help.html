@@ -117,8 +117,8 @@
 
       <section class="roundedbox">
         <p class="lead">
-          VideoHelper finds the videos playing in your browser and downloads them <strong>on this PC</strong>. The browser
-          extension spots the media; a small local helper program (yt-dlp + ffmpeg) does the downloading, merging and
+          VideoHelper finds videos on web pages and downloads them <strong>on this PC</strong>. The browser
+          extension spots the media. A small local helper program (yt-dlp + ffmpeg) does the downloading, merging and
           converting. Nothing is sent to any VideoHelper server — there isn't one.
         </p>
         <ol id="toc">
@@ -138,8 +138,10 @@
         <h2>Getting started</h2>
         <ol>
           <li>Install the local helper once: double-click <code>helper\install.bat</code> in the VideoHelper folder (see below).</li>
-          <li>Open a page with a video and start playing it (skip any ads).</li>
-          <li>Click the VideoHelper button in the toolbar. The icon turns from grey to blue and shows a counter when media is found.</li>
+          <li>Open a page with a video and click the VideoHelper toolbar button, even if the icon is grey.</li>
+          <li>Click <strong>Scan page</strong> to look for videos without starting playback.</li>
+          <li>If the player still needs to load, try <strong>Deep scan</strong>. It can start playback in a temporary muted copy of the page.</li>
+          <li>On a gallery, choose <strong>Check qualities</strong> for one item or <strong>Scan all</strong> beside <strong>Video links</strong> for the whole list.</li>
           <li>Pick a quality if there are several, then press <strong>Download</strong>. Progress appears right in the panel.</li>
           <li>When it's done, use <strong>Play</strong> or the folder button to open the file.</li>
         </ol>
@@ -171,6 +173,45 @@
         <h2>How detection works</h2>
         <ul>
           <li>
+            <strong>Scan page.</strong> VideoHelper looks for files and quality options in players, accessible
+            frames, page metadata, links and recent requests. It can read stream playlists or use yt-dlp to
+            check the current page. It never starts playback or changes quality.
+            If more videos appear as you scroll, scan again.
+          </li>
+          <li>
+            <strong>Video links.</strong> Choose <strong>Check qualities</strong> to check one item without leaving
+            the gallery. If yt-dlp misses the video or returns incomplete results for a generic player, VideoHelper
+            can try the link in a temporary muted tab. Some browser-only links use this check directly.
+            Choose <strong>Check player</strong> if a separate embedded player is offered.
+          </li>
+          <li>
+            <strong>Scan all.</strong> After <strong>Scan page</strong> or <strong>Deep scan</strong>,
+            check the listed links one at a time using your scan options. Watch the progress bar or choose
+            <strong>Stop</strong> to keep the results so far. New embedded players wait for a separate check.
+            If the site reports a rate limit (HTTP 429), the queue stops. Wait before trying again.
+            Scanning never starts a download.
+          </li>
+          <li>
+            <strong>Deep scan.</strong> This opens a fresh copy of the current page in a muted tab.
+            VideoHelper checks player settings and responses the site receives for video sources.
+            It can load an embedded player, check file types and MP4 headers, scroll to the player, request muted playback,
+            press a player’s play control or open its quality menu. It leaves the original page alone.
+            Visits can use data, count as views and appear in history. Selecting, moving or unmuting the
+            temporary tab cancels the check and leaves that tab open.
+          </li>
+          <li>
+            <strong>Scan options.</strong> The first two switches are on by default. Turn off
+            <strong>Try muted playback if needed</strong> to skip player actions. Sites can still autoplay.
+            Turn off <strong>Allow a temporary muted tab</strong> to disable <strong>Deep scan</strong> and
+            use only yt-dlp for link checks, including <strong>Scan all</strong>.
+          </li>
+          <li>
+            <strong>Try quality options</strong> is off by default and requires both other switches.
+            Some players provide a file only after you choose a resolution. This option lets VideoHelper
+            try up to six resolutions in an inactive temporary tab. It can use more data and the site may
+            remember the last selection. A quality label alone cannot create a download option.
+          </li>
+          <li>
             <strong>Network sniffing.</strong> The extension watches the requests a page makes and recognises video and
             audio files (MP4, WebM, MP3…), HLS playlists (<span class="tag">hls</span><span class="tag">m3u8</span>) and DASH
             manifests (<span class="tag">mpd</span>). Direct files are tagged <span class="tag">http</span>. It reads
@@ -187,18 +228,22 @@
             Twitch and many more) the helper analyses the page itself and lists the formats it finds
             (<span class="tag">fmt</span>).
           </li>
-          <li>Tiny files (ads, sounds, previews) are ignored. You can change the minimum size in Settings.</li>
+          <li>The network detector filters tiny files using the minimum size in Settings. A scan can list a file before its size is known.</li>
           <li>Videos protected with DRM are marked <strong>⚠️ DRM</strong> and can't be downloaded.</li>
         </ul>
       </section>
 
       <section class="roundedbox" id="panel">
         <h2>The panel and its buttons</h2>
-        <p>Each detected video shows a preview, its duration and size, the file name (click it to rename) and a quality selector.</p>
+        <p>Each video has a file name (click to rename) and a quality selector. Previews, duration and size appear when available.</p>
         <table class="actions">
           <tr><td><span class="ico" data-icon="settings"></span>Settings</td><td>Download folder, quality, MKV, notifications, history, appearance, the local helper status, and more.</td></tr>
           <tr><td>No video?</td><td>Tips for when nothing is detected, plus <strong>Force detection</strong> and <strong>Scan page with yt-dlp</strong>.</td></tr>
-          <tr><td><span class="ico" data-icon="scan"></span>Find qualities</td><td>Checks the current player for more files, including Video.js and JW Player sources. If that finds nothing new, yt-dlp analyses the page. Some sites only provide a higher quality after you switch playback in the player.</td></tr>
+          <tr><td><span class="ico" data-icon="scan"></span>Scan page</td><td>Finds videos and their advertised qualities before playback. Look under <strong>Video links</strong> for links to players and watch pages.</td></tr>
+          <tr><td><span class="ico" data-icon="globe"></span>Deep scan</td><td>Checks a copy of this page in a temporary muted tab. Control temporary tabs and playback attempts under <strong>Scan options</strong>.</td></tr>
+          <tr><td><span class="ico" data-icon="scan"></span>Scan all</td><td>Checks the links listed under <strong>Video links</strong>. Choose what to download once the videos appear.</td></tr>
+          <tr><td>Scan details</td><td>Shows the latest local scan summary, including counts of players, files and playlists, any player actions and reported limits. Use <strong>Copy details</strong> to copy this summary.</td></tr>
+          <tr><td><span class="ico" data-icon="sliders"></span>Find qualities</td><td>Checks the current player for more files, including Video.js and JW Player sources. If that finds nothing new, yt-dlp analyses the page. Some sites only provide a higher quality after you switch playback in the player.</td></tr>
           <tr><td><span class="ico" data-icon="link"></span>Paste a link</td><td>Downloads from a link without opening its page. Paste a video or playlist link and it's listed like a detected video (<span class="tag">link</span>).</td></tr>
           <tr><td>Select all / Download N selected</td><td>When a page has two or more videos, tick the ones you want (or <strong>Select all</strong>) to download them together, each in the quality chosen on its card.</td></tr>
           <tr><td><span class="ico" data-icon="download"></span>Download playlist</td><td>On a playlist page (YouTube, Vimeo showcases, SoundCloud sets, Bandcamp albums…), downloads every video, or the ones ticked under <strong>Choose videos</strong>, in one quality. They go into a folder named after the playlist, as "01 - Title", "02 - Title"… Up to 300 videos are listed.</td></tr>
@@ -206,7 +251,7 @@
           <tr><td><span class="ico" data-icon="folder"></span>Download folder</td><td>Opens the folder where files are saved.</td></tr>
           <tr><td><span class="ico" data-icon="trash"></span>Clear</td><td>Clears finished downloads from the panel (files stay on disk).</td></tr>
           <tr><td><span class="ico" data-icon="popup"></span>/<span class="ico" data-icon="sidebar"></span> Popup / Sidebar</td><td>Show the panel as a popup or in the browser's side panel.</td></tr>
-          <tr><td><span class="ico" data-icon="stop"></span>Stop</td><td>Cancels a download and deletes what it downloaded so far. For live streams it stops recording and keeps what was recorded.</td></tr>
+          <tr><td><span class="ico" data-icon="stop"></span>Stop</td><td>During <strong>Scan all</strong>, stops checking links and keeps completed results. On a download, cancels it and deletes the partial file. For live streams, stops recording and keeps what was recorded.</td></tr>
           <tr><td><span class="ico" data-icon="stop"></span>Stop all</td><td>Cancels the waiting and running downloads of a playlist (or of the videos you picked together).</td></tr>
           <tr><td><span class="ico" data-icon="pause"></span>Pause / <span class="ico" data-icon="play"></span>Resume</td><td>Pause stops a download but keeps what it downloaded; Resume continues from there. Paused downloads don't count toward "Downloads at the same time".</td></tr>
           <tr><td>Interrupted</td><td>A download that was running when the browser or the local helper closed. <strong>Resume</strong> continues it; <strong>Remove</strong> deletes what it had downloaded.</td></tr>
@@ -221,6 +266,8 @@
         <p>The big button runs your default action. The menu next to it offers every action, and lets you change the default (for all sites or just the current one).</p>
         <table class="actions">
           <tr><td><span class="ico" data-icon="download"></span>Download</td><td>Saves audio and video into your download folder as MP4 (or MKV if you prefer it in Settings).</td></tr>
+          <tr><td>Save GIF</td><td>Hover over a GIF on X or open its VideoHelper card. <strong>Save GIF</strong> creates a looping animation in your download folder. Choose <strong>Download video</strong> from the menu to save the video instead.</td></tr>
+          <tr><td><span class="ico" data-icon="send"></span>Discord</td><td>Paste a channel webhook into <strong>Settings → Discord</strong>. Confirm <strong>Discord</strong> on X to save a GIF locally and send a copy to the channel. The paper plane in <strong>Complete</strong> sends a saved GIF. A failed upload leaves your local file intact.</td></tr>
           <tr><td><span class="ico" data-icon="download_as"></span>Download As…</td><td>Asks where to save the file and under which name.</td></tr>
           <tr><td>Download part…</td><td>Saves only a stretch of the video. Type the start and end (like <code>90</code>, <code>1:30</code> or <code>1:02:03</code>); the file name gets the times, e.g. “My video (1m30s–2m45s)”. A normal cut can start a few seconds early; <strong>Precise cut</strong> is exact but slower. Not for live streams.</td></tr>
           <tr><td><span class="ico" data-icon="audio"></span>Audio</td><td>Saves only the sound, as MP3 or M4A (Settings → Downloads).</td></tr>
@@ -259,7 +306,10 @@ directory = 'example'</pre>
         <h2>Troubleshooting</h2>
         <h3>Nothing is detected</h3>
         <ul>
-          <li>Start playing the video and skip ads — many sites only load the real video when it plays.</li>
+          <li>Scroll to the video and click <strong>Scan page</strong>. On a long feed, a scan can reach its limit before checking every item.</li>
+          <li>Try <strong>Deep scan</strong> for the current page or <strong>Check qualities</strong> for a gallery item. If Deep scan is disabled, check <strong>Scan options</strong>.</li>
+          <li>Look in <strong>Scan details</strong> for a blocked action or an unreadable playlist. If you see only quality labels, review <strong>Try quality options</strong> under <strong>Scan options</strong> and repeat the check.</li>
+          <li>Some sites require you to sign in, keep the page visible or press Play yourself. Open the video and start playback once if necessary.</li>
           <li>If the video appears but your preferred resolution is missing, click <strong>Find qualities</strong> above the video list when available.</li>
           <li>Click <strong>No video?</strong> → <strong>Force detection</strong> to reload the page with a fresh cache.</li>
           <li>Click <strong>Scan page with yt-dlp</strong> to let the helper analyse the page directly.</li>
@@ -293,8 +343,11 @@ directory = 'example'</pre>
       <section class="roundedbox" id="privacy">
         <h2>Privacy</h2>
         <ul>
-          <li>Everything stays on this PC: settings, smartnaming rules and history live in the browser's local extension storage; files go to your folder.</li>
-          <li>The only network traffic is the normal requests to the video sites themselves (made by your browser and the helper), and once a day the helper asking pypi.org (Python's package index) for a newer yt-dlp. Turn off <strong>Keep yt-dlp up to date</strong> to stop that; <code>%LOCALAPPDATA%\VideoHelper\ytdlp-update.json</code> only keeps the dates and the version.</li>
+          <li>Settings, smartnaming rules and history live in local extension storage. Downloads go to your selected folder.</li>
+          <li>Temporary tabs use the same window and browsing mode as your original tab. Each visit can use your signed-in session, load ads or media, and count as a view. Check the size of the list before choosing <strong>Scan all</strong>. Site preferences and browser history can persist after the tab closes.</li>
+          <li>Scan results stay with the original page in browser session storage. <strong>Scan details</strong> omits addresses, titles, cookies, headers and response bodies. Copying this report puts it on the clipboard without uploading it.</li>
+          <li>The browser and helper contact video sites. The helper can also check pypi.org daily for a newer yt-dlp. Turn off <strong>Keep yt-dlp up to date</strong> to stop these checks. The file <code>%LOCALAPPDATA%\VideoHelper\ytdlp-update.json</code> stores dates and the version.</li>
+          <li>Optional Discord sharing sends only the GIF as <code>animation.gif</code> after confirmation. The webhook URL is saved in local extension storage. Keep it private and remove it in <strong>Settings → Discord</strong> when you no longer need it.</li>
           <li>Download history is off unless you turn it on, and you can clear it any time.</li>
           <li>The helper's log (<code>%LOCALAPPDATA%\VideoHelper\host.log</code>) only records which commands ran and what went wrong: no web addresses, titles or file names. <strong>Settings → Local helper → Clear helper log</strong> empties it.</li>
           <li>Page analyses are kept in <code>%TEMP%\VideoHelper-info</code> for 20 minutes so downloads start faster (titles and stream links, no cookies). Older ones are deleted when the helper starts, after each analysis and when it exits.</li>
